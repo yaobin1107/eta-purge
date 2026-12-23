@@ -14,7 +14,7 @@ import io.github.etapurge.PurgeConfig;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
-/** 在 Eta 进程里解析目标并安装全部 Hook。 */
+/** 在目标进程里解析目标并安装全部 Hook。 */
 public final class HookInstaller {
     private HookInstaller() {}
 
@@ -23,15 +23,17 @@ public final class HookInstaller {
     public static List<XposedInterface.HookHandle> install(XposedModule module,
                                                            ApplicationInfo targetInfo,
                                                            ClassLoader classLoader,
-                                                           String processName) {
+                                                           String processName,
+                                                           String packageName) {
         List<XposedInterface.HookHandle> handles = new ArrayList<>();
         HookRuntime.setProcessName(processName);
+        HookRuntime.setTargetPackage(packageName);
         HookRuntime.setTargetLoader(classLoader);
         HookRuntime.setTargetInfo(targetInfo);
         HookRuntime.resetStartedAt();
 
-        HookRuntime.recordHook("eta.packageReady", "core", "Eta 进程收到 PackageReady",
-                HookRuntime.STATE_INSTALLED, "process=" + processName);
+        HookRuntime.recordHook("eta.packageReady", "core", "目标进程收到 PackageReady",
+                HookRuntime.STATE_INSTALLED, "package=" + packageName + ", process=" + processName);
         Context host = HookRuntime.resolveHostContext();
         if (host != null) {
             HookRuntime.setHostContext(host);
@@ -49,13 +51,24 @@ public final class HookInstaller {
         ctx.classLoader = classLoader;
         ctx.apkPath = targetInfo.sourceDir;
         ctx.cacheDir = cacheDir;
+        ctx.packageName = packageName;
         ctx.versionCode = 0L;
         try {
-            ctx.versionCode = host.getPackageManager()
-                    .getPackageInfo(PurgeConfig.TARGET_PACKAGE, 0).getLongVersionCode();
+            if (host != null) {
+                ctx.versionCode = host.getPackageManager()
+                        .getPackageInfo(packageName, 0).getLongVersionCode();
+            }
         } catch (Throwable ignored) {
         }
 
+        // flavor 判定：release 包名与上游 Eta 相同，必须靠结构探针区分。
+        TargetFlavor.detect(ctx);
+        HookRuntime.setTargetFlavor(ctx.flavor, ctx.flavorSource);
+        HookRuntime.recordHook("target.flavor", "core", "目标变体判定",
+                HookRuntime.STATE_INSTALLED,
+                TargetFlavor.describe(ctx) + ", package=" + packageName);
+
+        // ---- 提示词注入：优先整条 system 消息列表，兜底核心提示词字符串 ----
         Method prompt = TargetResolver.resolvePromptMessages(ctx);
         if (prompt != null) {
             tryAdd(handles, () -> PromptHook.install(module, prompt), "prompt.messages", "prompt",
@@ -64,6 +77,16 @@ public final class HookInstaller {
             recordMissing("prompt.messages", "prompt", "系统提示词注入");
         }
 
+        Method core = TargetResolver.resolvePromptCore(ctx);
+        if (core != null) {
+            tryAdd(handles, () -> PromptCoreHook.install(module, core), "prompt.core", "prompt",
+                    "核心系统提示词改写");
+        } else if (prompt == null) {
+            // 两条都没解析到才算缺失：prompt.core 只是兜底，不是必需项。
+            recordMissing("prompt.core", "prompt", "核心系统提示词改写");
+        }
+
+        // ---- 子代理：Eta Flat 上结构性不可用，由 TargetResolver 标记 unsupported ----
         Method envelope = TargetResolver.resolveSubagentEnvelope(ctx);
         Method guard = TargetResolver.resolveSubagentGuard(ctx);
         XposedInterface.HookHandle guardHandle = null;
@@ -76,7 +99,7 @@ public final class HookInstaller {
             if (guardHandle != null) {
                 add(handles, guardHandle, "subagent.guard", "subagent", "子代理嵌套守卫");
             }
-        } else {
+        } else if (TargetFlavor.subagentDepthSupported(ctx.flavor)) {
             HookRuntime.recordHook("subagent.guard", "subagent", "子代理嵌套守卫",
                     HookRuntime.STATE_UNSUPPORTED,
                     "release 包中守卫已内联，无法单独 Hook；深度提升不可用");
@@ -84,7 +107,7 @@ public final class HookInstaller {
         if (envelope != null) {
             tryAdd(handles, () -> SubagentHook.installEnvelope(module, envelope), "subagent.envelope",
                     "subagent", "子代理上下文信封");
-        } else {
+        } else if (TargetFlavor.subagentDepthSupported(ctx.flavor)) {
             recordMissing("subagent.envelope", "subagent", "子代理上下文信封");
         }
 
@@ -112,16 +135,18 @@ public final class HookInstaller {
             recordMissing("permission.permissions", "permission", "运行权限策略放宽");
         }
 
-        int overrideCount = TargetOverrides.size();
+        int overrideCount = TargetOverrides.size(packageName);
         if (overrideCount > 0) {
-            HookRuntime.recordHook("targets.override", "core", "外部锚点覆盖 targets.json",
-                    HookRuntime.STATE_INSTALLED, "entries=" + overrideCount);
+            HookRuntime.recordHook("targets.override", "core", "外部锚点覆盖",
+                    HookRuntime.STATE_INSTALLED, "entries=" + overrideCount
+                            + ", file=" + TargetOverrides.fileNameFor(packageName));
         }
-        int patchCount = io.github.etapurge.PatchTable.items().size();
+        int patchCount = io.github.etapurge.hook.PatchEngine.count();
         HookRuntime.recordHook("patches.loaded", "patches", "注入/清洗补丁表",
-                patchCount >= 56 ? HookRuntime.STATE_INSTALLED : HookRuntime.STATE_FAILED,
+                patchCount > 0 ? HookRuntime.STATE_INSTALLED : HookRuntime.STATE_FAILED,
                 "count=" + patchCount);
 
+        // 只有真正缺失的目标才生成一键修复脚本；unsupported 不算缺失。
         List<String> missingIds = new ArrayList<>();
         for (HookRuntime.Resolution r : HookRuntime.resolutions()) {
             if (HookRuntime.STATE_MISSING.equals(r.state)) missingIds.add(r.id);
@@ -195,5 +220,10 @@ public final class HookInstaller {
         } catch (Throwable t) {
             HookRuntime.log(Log.WARN, "attach prefs listener failed", t);
         }
+    }
+
+    /** 目标包是否在模块作用域内。 */
+    static boolean inScope(String packageName) {
+        return PurgeConfig.isTargetPackage(packageName);
     }
 }

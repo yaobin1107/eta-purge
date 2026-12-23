@@ -6,8 +6,6 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -88,8 +86,7 @@ public final class PromptHook {
             if (item != null && item.getClass() == sysClass) {
                 String content = Reflect.longestString(item);
                 if (content != null) {
-                    String patched = PatchEngine.apply(content);
-                    if (strip) patched = applyPatches(patched, userRewrites);
+                    String patched = cleanText(content, prefs, strip, userRewrites);
                     if (!patched.equals(content)) {
                         Object rebuilt = MsgUtil.rebuildSystem(item, patched);
                         if (rebuilt != null) {
@@ -129,6 +126,36 @@ public final class PromptHook {
         return built;
     }
 
+    /**
+     * 对单段系统提示词做清洗（补丁引擎 + 身份剥离 + 用户自定义改写）。
+     * {@code prompt.messages} 与 {@code prompt.core} 两个 Hook 共用。
+     */
+    public static String cleanText(String content, SharedPreferences prefs,
+                                   boolean strip, JSONArray userRewrites) {
+        if (content == null || content.isEmpty()) return content;
+        String out = PatchEngine.apply(content);
+        if (strip) out = applyPatches(out, userRewrites);
+        return out;
+    }
+
+    /**
+     * 清洗并按需把注入块追加到同一段文本末尾（供 {@code prompt.core} 使用）。
+     * 注入是幂等的：文本里已含同一段注入时不重复追加。
+     */
+    public static String transformSystemText(String content, SharedPreferences prefs, boolean roleplay) {
+        if (content == null || content.isEmpty()) return content;
+        if (!PurgeConfig.getBool(prefs, PurgeConfig.KEY_MASTER)) return content;
+        if (roleplay && !PurgeConfig.getBool(prefs, PurgeConfig.KEY_SCOPE_ROLEPLAY)) return content;
+        boolean strip = PurgeConfig.getBool(prefs, PurgeConfig.KEY_IDENTITY_STRIP);
+        JSONArray userRewrites = strip ? PurgeConfig.rewrites(prefs) : new JSONArray();
+        String out = cleanText(content, prefs, strip, userRewrites);
+        String injection = buildInjection(prefs);
+        if (!injection.isEmpty() && !out.contains(injection)) {
+            out = out + "\n\n" + injection;
+        }
+        return out;
+    }
+
     private static void skip(String reason) {
         if (SKIP_REPORTED.compareAndSet(false, true)) {
             HookRuntime.recordHook("prompt.skipped", "prompt", "提示词注入被跳过",
@@ -160,7 +187,8 @@ public final class PromptHook {
         if (!directives.isEmpty()) {
             if (sb.length() > 0) sb.append("\n\n");
             sb.append(directives);
-            PatchEngine.recordDirectiveHit(56);
+            // 注入项 id 取自当前补丁表，不再写死 56。
+            PatchEngine.recordDirectiveHit(PatchEngine.injectDirectiveId());
         }
         return sb.toString();
     }

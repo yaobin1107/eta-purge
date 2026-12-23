@@ -109,7 +109,7 @@ a{color:var(--accent);text-decoration:none}
   <nav>
     <button data-tab="status" class="on">状态</button>
     <button data-tab="integrations">集成</button>
-    <button data-tab="patches">清洗 56</button>
+    <button data-tab="patches" id="tabBtnPatches">清洗</button>
     <button data-tab="update">更新</button>
     <button data-tab="backup">备份</button>
     <button data-tab="about">说明</button>
@@ -122,7 +122,7 @@ a{color:var(--accent);text-decoration:none}
       <h2>总览</h2>
       <div class="grid">
         <div class="tile"><div class="k">LSPosed 连接</div><div class="v small" id="tLsp">-</div></div>
-        <div class="tile"><div class="k">目标 Eta</div><div class="v small" id="tEta">-</div></div>
+        <div class="tile"><div class="k">目标应用</div><div class="v small" id="tEta">-</div></div>
         <div class="tile"><div class="k">注入进程报告</div><div class="v small" id="tHooks">-</div></div>
         <div class="tile"><div class="k">清洗补丁</div><div class="v small" id="tPatches">-</div></div>
         <div class="tile"><div class="k">更新</div><div class="v small" id="tUpdate">-</div></div>
@@ -132,10 +132,11 @@ a{color:var(--accent);text-decoration:none}
       <div class="btns">
         <button class="btn" id="btnRefresh">刷新状态</button>
         <button class="btn" id="btnCheckAll">检测更新</button>
-        <button class="btn ghost" id="btnAsk">向 Eta 请求状态</button>
-        <button class="btn ghost" id="btnOpenEta">打开 Eta</button>
+        <button class="btn ghost" id="btnAsk">向目标请求状态</button>
+        <button class="btn ghost" id="btnOpenEta">打开目标应用</button>
         <button class="btn ghost" id="btnExportDiag">导出诊断</button>
       </div>
+      <div class="hint small" id="targetPkgLine" style="margin-top:8px"></div>
       <div class="hint small" id="checkAllLine" style="margin-top:8px"></div>
       <div class="hint small" id="etaChangeLine" style="margin-top:6px"></div>
       <div class="hint small" id="storageLine" style="margin-top:6px"></div>
@@ -145,7 +146,8 @@ a{color:var(--accent);text-decoration:none}
 
     <div class="card">
       <h2>目标方法解析</h2>
-      <div class="hint">按 已知版本映射 → 未混淆类名 → DexKit 字符串锚点 顺序定位。</div>
+      <div class="hint">按 外部覆盖 → 缓存 → 已知版本映射 → 未混淆类名 → DexKit 字符串锚点 顺序定位；
+        Eta Flat 没有子代理信封/守卫，对应项显示「不支持」属正常。</div>
       <div class="list" id="targetList"></div>
     </div>
 
@@ -247,12 +249,12 @@ a{color:var(--accent);text-decoration:none}
       </div>
       <div class="row">
         <div><div class="label">子代理深度提升</div>
-          <div class="desc">需守卫可 Hook；Eta 4.0.2 release 中守卫被内联，此项显示不可用。</div></div>
+          <div class="desc">需守卫可 Hook；上游 Eta 4.0.2 release 中守卫被内联，Eta Flat 结构性禁止嵌套，此项在两者上都显示「不支持」。</div></div>
         <label class="switch"><input type="checkbox" data-key="subagent_depth_enabled"><span class="slider"></span></label>
       </div>
       <div class="row">
         <div><div class="label">运行权限策略放宽</div>
-          <div class="desc">将 AgentRuntimePolicy 的工具权限全部置真。系统权限仍需 Eta 自行授予。</div></div>
+          <div class="desc">将 AgentRuntimePolicy 的工具权限全部置真。系统权限仍需目标应用自行授予。</div></div>
         <label class="switch"><input type="checkbox" data-key="permission_relax"><span class="slider"></span></label>
       </div>
       <div class="row">
@@ -271,8 +273,8 @@ a{color:var(--accent);text-decoration:none}
   <!-- 清洗补丁 -->
   <section id="tab-patches">
     <div class="card">
-      <h2>注入 / 清洗补丁（56 项）</h2>
-      <div class="hint">按 Eta 4.0.2 提示词文本适配的 56 项清洗/注入规则，每项可单独开关。启用项对<b>每一次请求</b>都重新生效（不是一次性适配），命中次数按 Eta 进程累计，重启 Eta 会归零。</div>
+      <h2 id="patchTitle">注入 / 清洗补丁</h2>
+      <div class="hint">按上游 Eta 4.0.2 与 Eta Flat 4.7.x 两套提示词文本同时适配的清洗/注入规则，每项可单独开关。启用项对<b>每一次请求</b>都重新生效（不是一次性适配），命中次数按目标进程累计，重启后归零。</div>
       <div class="hint" id="patchScan" style="margin-bottom:8px"></div>
       <div class="hint small" style="margin-bottom:8px">
         徽标含义：<b>命中 N</b> 本次内容里匹配并被替换；<b>已覆盖</b> 目标文本已被互补补丁（如 #1 整行替换）先处理掉；
@@ -302,7 +304,7 @@ a{color:var(--accent);text-decoration:none}
     </div>
     <div class="card">
       <h2>上游规则同步（dsh-purge）</h2>
-      <div class="hint">本模块 56 项补丁与破甲稿基线取自 dsh-purge；这里按
+      <div class="hint">本模块的补丁表与破甲稿基线取自 dsh-purge（基线 1.8.22）；这里按
         <span class="mono">lib/patches</span> 下 6 个源文件的<b>内容指纹</b>判断规则是否变化
         （不用提交号，避免 merge 口径误报）。检测只报告状态，不会自动把上游规则合并进本模块——
         需要新版模块时按检测结果发布即可。</div>
@@ -519,7 +521,7 @@ function showUpdateDialog(res){
     b.textContent = a.label;
     b.onclick = () => {
       if(a.id === "updInstall"){ runInstall(); }
-      if(a.id === "updUpstream"){ parse(B.openUrl("https://github.com/dfkcj/eta-purge/releases")); }
+      if(a.id === "updUpstream"){ parse(B.openUrl("https://github.com/yaobin1107/eta-purge/releases")); }
       document.getElementById("updOverlay").style.display = "none";
     };
     box.appendChild(b);
@@ -631,9 +633,18 @@ document.addEventListener("DOMContentLoaded", function(){
 
 let S = null;
 let patchDisabled = new Set();
+/** 当前补丁表的最大 id；表未加载时回退 0（此时不解析任何 id）。 */
+function patchMaxId(){
+  const list = (S && S.patches) || [];
+  let max = 0;
+  list.forEach(p => { if(p && p.id > max) max = p.id; });
+  return max;
+}
 function parsePatchOff(v){
   const set = new Set();
-  String(v || "").split(",").forEach(x => { const n = parseInt(x.trim(), 10); if(n >= 1 && n <= 56) set.add(n); });
+  const max = patchMaxId();
+  if(!max) return set;
+  String(v || "").split(",").forEach(x => { const n = parseInt(x.trim(), 10); if(n >= 1 && n <= max) set.add(n); });
   return set;
 }
 function patchOffString(){
@@ -690,6 +701,10 @@ function renderPatches(){
   const scan = (S.hooks && S.hooks.patchScan) || {};
   $("patchScan").textContent = `注入进程累计扫描 ${scan.messages || 0} 条系统消息 / ${scan.chars || 0} 字符 · 累计命中 ${hitTotal}`;
   $("tPatches").textContent = `${list.length} 项 · 启用 ${enabled} · 命中 ${hitTotal}`;
+  const title = $("patchTitle");
+  if(title) title.textContent = `注入 / 清洗补丁（${list.length} 项）`;
+  const tabBtn = $("tabBtnPatches");
+  if(tabBtn) tabBtn.textContent = `清洗 ${list.length}`;
 }
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
@@ -720,6 +735,18 @@ function render(){
   $("tEta").textContent = eta.installed ? ("v" + (eta.versionName || eta.versionCode)) : "未安装";
   $("tEta").className = "v small " + (eta.installed ? "ok" : "bad");
 
+  // 作用域内三个目标包的安装情况
+  const tgList = S.targets || [];
+  const tgLine = $("targetPkgLine");
+  if(tgLine){
+    tgLine.innerHTML = tgList.length ? tgList.map(t =>
+      `<span class="${t.installed ? "ok" : "muted"}">${esc(t.label || t.packageName)}</span>` +
+      `<span class="mono small"> ${esc(t.packageName)}</span>` +
+      (t.installed ? ` <span class="small">v${esc(t.versionName || t.versionCode)}</span>`
+                   : ` <span class="small muted">未安装</span>`)
+    ).join(" · ") : `<span class="muted">暂无数据</span>`;
+  }
+
   const missingTargets = targets.filter(t=>t.state==="missing").length;
   const installed = hooks.filter(h=>h.state==="installed").length;
   const missing = hooks.filter(h=>h.state==="missing"||h.state==="failed").length;
@@ -744,7 +771,9 @@ function render(){
     $("processLine").innerHTML =
       `进程 <span class="mono">${esc(S.hooks.process)}</span> · pid ${esc(S.hooks.pid)} · ` +
       `模块 ${esc(S.hooks.moduleVersionName || "?")} (${esc(S.hooks.moduleVersionCode)})${vSrc} · ` +
-      `目标 ${esc(S.hooks.targetVersionName || "?")} (${esc(S.hooks.targetVersionCode)}) · ` +
+      `目标 ${esc(S.hooks.targetLabel || S.hooks.targetFlavor || "?")} ` +
+      `<span class="mono">${esc(S.hooks.targetPackage || "")}</span> ` +
+      `${esc(S.hooks.targetVersionName || "?")} (${esc(S.hooks.targetVersionCode)}) · ` +
       `上下文 ${esc(S.hooks.contextSource || "无")} · 上报 ${esc(fmtTime(S.hooks.reportedAt))}` + err + wErr;
   } else if(!(S.lsposed && S.lsposed.bound)){
     $("processLine").innerHTML =
@@ -752,8 +781,9 @@ function render(){
       `<div class="small muted" style="margin-top:6px">诊断文件：${esc(S.hookStatusFile || "")}</div>`;
   } else {
     $("processLine").innerHTML =
-      `已连接 LSPosed，但尚未收到 Eta 进程上报：请确认作用域已勾选 <span class="mono">io.github.mangi.eta</span>，` +
-      `彻底停止后重开 Eta，再点「向 Eta 请求状态」。` +
+      `已连接 LSPosed，但尚未收到目标进程上报：请确认作用域已勾选 ` +
+      `<span class="mono">io.github.mangi.eta</span> / <span class="mono">.coexist</span> / ` +
+      `<span class="mono">.dev</span> 中你实际安装的那个，彻底停止后重开，再点「向目标请求状态」。` +
       `<div class="small muted" style="margin-top:6px">也可查看诊断文件 ${esc(S.hookStatusFile || "")} 与同目录 etapurge-hook.log</div>`;
   }
 
@@ -807,7 +837,9 @@ function render(){
   // 只保留「更新内容」，不再单独重复一段「发布说明」
   const ec = S.etaChange || {};
   if(ec.pending){
-    $("etaChangeLine").innerHTML = `<span class="warn">Eta 已升级</span>：${esc(ec.from || "?")} → ${esc(ec.to || "?")}。`
+    $("etaChangeLine").innerHTML = `<span class="warn">目标已升级</span>` +
+      (ec.packageName ? `（<span class="mono">${esc(ec.packageName)}</span>）` : "") +
+      `：${esc(ec.from || "?")} → ${esc(ec.to || "?")}。`
       + ` 目标锚点会用新版本重新解析，若下面出现「缺失/不支持」点「导出诊断」把包发我即可。`
       + ` <a href="javascript:void(0)" id="btnClearEta">已确认</a>`;
     const c = $("btnClearEta");
@@ -830,7 +862,7 @@ function render(){
     ? (up.rulesChanged ? ("已变更" + (changed ? "：" + changed : "")) : "与基线一致")
     : "未检测";
   $("upRules").className = "v small " + (!up.checkedAt ? "muted" : (up.rulesChanged ? "warn" : "ok"));
-  $("upCount").textContent = "本模块 " + (up.modulePatchCount || 56) + " 项";
+  $("upCount").textContent = "本模块 " + (up.modulePatchCount || (S.patches ? S.patches.length : 0)) + " 项";
   const upAt = up.checkedAt ? ("检测于 " + fmtTime(up.checkedAt) + " · 来源 " + (up.source || "-")) : "尚未检测上游";
   const upCommit = up.latestCommit
     ? `规则目录提交 ${String(up.latestCommit).slice(0, 8)} · ${fmtTime(Date.parse(up.latestCommitDate || 0))} — ${(up.latestCommitMessage || "").split("\n")[0]}`
@@ -1091,14 +1123,14 @@ $("btnPatchAll").onclick = () => {
   patchDisabled = new Set();
   window.__formDirty = true;
   renderPatches();
-  toast("已全开 56 项，记得保存");
+  toast(`已全开 ${(S && S.patches ? S.patches.length : 0)} 项，记得保存`);
 };
 $("btnPatchNone").onclick = () => {
   patchDisabled = new Set();
-  for(let i = 1; i <= 56; i++) patchDisabled.add(i);
+  ((S && S.patches) || []).forEach(p => patchDisabled.add(p.id));
   window.__formDirty = true;
   renderPatches();
-  toast("已全关 56 项，记得保存");
+  toast(`已全关 ${patchDisabled.size} 项，记得保存`);
 };
 $("btnPatchSave").onclick = () => {
   const r = parse(B.saveConfig(JSON.stringify(collectConfig())));

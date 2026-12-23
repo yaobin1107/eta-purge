@@ -13,7 +13,7 @@ import java.util.Arrays;
 import java.util.Locale;
 
 /**
- * 上游规则同步检测：本模块的 56 项补丁与破甲稿基线来自 dsh-purge 1.8.17。
+ * 上游规则同步检测：本模块的补丁表与破甲稿基线来自 dsh-purge 1.8.22。
  *
  * <p>上游发布新版本或改了 lib/patches 目录时，本模块的规则应跟进；这里只做“检测 + 提示”，
  * 不自动改写模块 APK。检测两路：
@@ -28,11 +28,19 @@ public final class UpstreamManager {
     public static final String REPO = "kingcharleslzy-ai/dsh-purge";
     public static final String REPO_URL = "https://github.com/" + REPO;
 
-    /** 本模块规则所依据的上游基线（1.8.18；与 1.8.17 的规则文件逐字节一致）。 */
-    public static final String BASELINE_VERSION = "1.8.18";
+    /**
+     * 本模块规则所依据的上游基线。
+     *
+     * <p>1.8.18 → 1.8.22 之间上游只改了宿主安装/换包/自检代码，
+     * {@code lib/patches} 六个源文件的 blob sha 与 1.8.18 逐字节一致，
+     * {@code lib/asset-table.js}（默认注入正文）、{@code lib/boost.js}、
+     * {@code lib/refusal-retry.js} 等提示词相关文件同样未变，
+     * 因此只需要把基线版本号与提交号推进到 1.8.22。</p>
+     */
+    public static final String BASELINE_VERSION = "1.8.22";
     public static final String BASELINE_COMMIT =
-            "29524b1b7b53cff8d32db336eb0f93006a5d90d9";
-    public static final String BASELINE_COMMIT_DATE = "2026-12-21T00:17:45+08:00";
+            "170c715b3e1eaa994950b70b6c2ef04d131cf17b";
+    public static final String BASELINE_COMMIT_DATE = "2026-12-23T02:46:18+08:00";
     /** 六个补丁源文件的 blob sha（内容寻址，比提交号稳定）。 */
     public static final String[] BASELINE_BLOBS = {
             "f7ca7f5319873fbb9a8c2c4deea96d84e0245016", // prompt.mjs
@@ -46,7 +54,6 @@ public final class UpstreamManager {
     public static final String BASELINE_FINGERPRINT =
             "e1bfd9097983652f493e30cfac46b737efb0a1394159d8953558dd8e426e75b3";
     public static final int BASELINE_PATCH_COUNT = 73;
-    public static final int MODULE_PATCH_COUNT = PatchEngineCount.COUNT;
 
     private static final String[] PATCH_FILES = {
             "prompt.mjs", "code.mjs", "engine.mjs", "new-tools.mjs", "opt-in.mjs", "stability.mjs",
@@ -59,9 +66,13 @@ public final class UpstreamManager {
         return ctx.getSharedPreferences(PurgeConfig.PREFS_UPDATE, Context.MODE_PRIVATE);
     }
 
-    /** 供索引常量使用（避免依赖 hook 包）。 */
-    private static final class PatchEngineCount {
-        static final int COUNT = 56;
+    /** 本模块当前补丁表条目数（不再写死 56）。 */
+    public static int modulePatchCount() {
+        try {
+            return PatchTable.items().size();
+        } catch (Throwable t) {
+            return 0;
+        }
     }
 
     public static JSONObject status(Context ctx) {
@@ -74,7 +85,7 @@ public final class UpstreamManager {
             o.put("baselineCommit", BASELINE_COMMIT);
             o.put("baselineCommitDate", BASELINE_COMMIT_DATE);
             o.put("baselinePatchCount", BASELINE_PATCH_COUNT);
-            o.put("modulePatchCount", MODULE_PATCH_COUNT);
+            o.put("modulePatchCount", modulePatchCount());
             o.put("latestVersion", sp.getString("up_version", ""));
             o.put("latestCommit", sp.getString("up_commit", ""));
             o.put("latestCommitDate", sp.getString("up_commit_date", ""));

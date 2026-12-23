@@ -17,8 +17,10 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 /**
  * Eta Purge 模块入口（libxposed API 102）。
  *
- * <p>作用域：io.github.mangi.eta。仅在 Eta 主进程安装 Prompt / 重试 / 压缩 / 权限 /
- * 子代理相关 Hook；:voice、:recognition 等辅助进程只读取配置，不安装 Hook。</p>
+ * <p>作用域：{@code io.github.mangi.eta}（上游 Eta 与 Eta Flat release 共用）、
+ * {@code io.github.mangi.eta.coexist}、{@code io.github.mangi.eta.dev}。
+ * 仅在目标主进程安装 Prompt / 重试 / 压缩 / 权限 / 子代理相关 Hook；
+ * :voice、:recognition 等辅助进程只读取配置，不安装 Hook。</p>
  */
 public class ModuleMain extends XposedModule {
     private static final String TAG = "EtaPurge";
@@ -60,9 +62,11 @@ public class ModuleMain extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!PurgeConfig.TARGET_PACKAGE.equals(param.getPackageName())) return;
+        String pkg = param.getPackageName();
+        if (!PurgeConfig.isTargetPackage(pkg)) return;
+        HookRuntime.setTargetPackage(pkg);
         String process = HookRuntime.processName();
-        if (!PurgeConfig.TARGET_PACKAGE.equals(process)) {
+        if (!pkg.equals(process)) {
             log(Log.INFO, TAG, "skip hooks in secondary process " + process);
             return;
         }
@@ -73,9 +77,9 @@ public class ModuleMain extends XposedModule {
         }
         try {
             List<HookHandle> installed = HookInstaller.install(
-                    this, param.getApplicationInfo(), param.getClassLoader(), process);
+                    this, param.getApplicationInfo(), param.getClassLoader(), process, pkg);
             handles.addAll(installed);
-            log(Log.INFO, TAG, "Eta hooks installed: " + installed.size());
+            log(Log.INFO, TAG, "hooks installed for " + pkg + ": " + installed.size());
         } catch (Throwable t) {
             HookRuntime.setInstallError(t.getClass().getSimpleName() + ": " + t.getMessage());
             HookRuntime.recordHook("install.error", "core", "Hook 安装异常",

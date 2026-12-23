@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.9.0（Eta Flat 支持 + dsh-purge 1.8.22 对齐）
+
+### 新增：Hook Eta Flat
+
+- 作用域从单个包扩到三个：`io.github.mangi.eta`（上游 Eta 与 Eta Flat release 共用）、
+  `io.github.mangi.eta.coexist`、`io.github.mangi.eta.dev`；`scope.list`、`<queries>`、
+  状态/规则/覆盖文件目录、诊断导出、版本记录全部按包分开。
+- release 包名与上游相同，新增 `TargetFlavor` 结构探针：命中 `delegation_depth: 1/1`
+  判为上游 Eta，命中 `eta-gallery` 判为 Eta Flat；`coexist` / `dev` 后缀直接判为 Eta Flat。
+- 新增 `prompt.core` 目标（`buildCoreSystemPrompt`，返回 String）：Eta Flat 把提示词正文
+  搬进了这个私有方法，原有锚点会落在它身上而被 `prompt.messages` 的形态校验拒绝。
+  两条同时命中时清洗幂等、注入按 `contains` 去重，不会重复注入。
+- `prompt.messages` 补 Eta Flat 锚点组（`memory_get` / `skills_read` / `app_inspect` / `subagent`）。
+- `compaction.compact` 形态校验加宽到 `compact$default`（`(Session, ZZZ, I, Object)`）与 `(ZZZI)`。
+- Eta Flat 没有 `SubagentContextEnvelope` / `SubagentToolGuard`，也没有 `delegation_depth` 文案，
+  深度被 `SubagentProfile.FORBIDDEN_TOOLS` 与子配置 `subagentTools=false` 结构性锁死。
+  这两个目标在 Eta Flat 上标记 `unsupported`，不再计入缺失、也不再触发一键修复脚本。
+- `targets.json` 支持按包分文件 `targets.<包名>.json`；解析缓存按「包名 + versionCode」隔离。
+- 状态 JSON 新增 `targetPackage` / `targetFlavor` / `targetFlavorSource` / `targetLabel` / `patchCount`。
+
+### 补丁表适配 Eta Flat
+
+- 14 / 15 / 45 / 48 / 54 五条改成交替式正则，同时覆盖上游与 Eta Flat 措辞。
+- **修复 #41 长期失效**：`terminal(action=check_root)` 的括号未转义被当成正则分组，
+  这条补丁在上游 Eta 4.0.2 上也从未命中过；现已转义。
+- 新增 #57 `flat.no_blind_scan`：去掉 Eta Flat 新增的「禁止盲扫无关目录或搜公网、直接询问」硬性限定。
+- 补丁条数不再写死：引擎按当前表的最大 id 动态分配，WebUI 计数改为读实际条数（现为 57）。
+
+### 对齐 dsh-purge 1.8.22
+
+- 基线版本 1.8.18 → 1.8.22（提交 `170c715b`）。`lib/patches` 六个源文件的 blob sha 与指纹、
+  `lib/asset-table.js`、`lib/boost.js`、`lib/refusal-retry.js` 等提示词相关文件自 1.8.18 起未变，
+  `default_prompt.txt` 与上游加密槽逐字一致。
+- 尾部强化段改用 dsh-purge 的 `BOOST_TEXT`（`<dsh_boost>` 块），替换掉旧的内置短稿。
+- 拒绝识别从 3 条扩到 dsh-purge 的 24 条 `REFUSAL_PATTERNS` + `refusal-shapes.js` 独有的
+  `^无法(?:协助|帮助|提供|满足)`，并移植 `refusalHead` 归一化、元拒绝保护、
+  `deliveryIsThin` / `looksLikePartialRefusal`。
+- 拒绝重试从单次改为 dsh-purge 的四臂 frames：`RETRY_NUDGE` → `FRAME_NUDGE` → seed-prim →
+  `DECOMPOSE_NUDGE`，每臂重新判定直到不再被判为拒绝/半拒绝。
+- 续跑引导改用 dsh-purge 的 `continueText`（`继续`）。
+- 新增 `tools/sync-dsh-purge.mjs`：解出上游加密槽比对默认稿、打印 boost/拒答素材、校验基线指纹。
+
+### 其它
+
+- 修复压缩兜底默认值不一致：`defaultBool` 此前对 `compaction_guard` 返回 true，与
+  `defaults()` 的 false 及 dsh-purge 的 `GUARD_DEFAULT_MODE="off"` 冲突。
+- 自更新源改为本仓库 `yaobin1107/eta-purge`（旧值按 schema 迁移）：继续指向上游会下载到
+  不含 Eta Flat 适配的包并覆盖本分支。
+- `tools/reanchor.py` / `scripts/verify-eta-anchors.py` 支持变体判定、`prompt.core` 与按包输出。
+- `scripts/check-apk.py` 的 `scope.list` 断言更新为三个包。
+- 版本号 1.8.0/35 → 1.9.0/36。
+
 ## 1.8.0（最终版）
 
 > 集中修复此前积累的各类问题，作为功能定型版本；后续不再频繁迭代，仅在必要时不定期更新。

@@ -8,6 +8,7 @@ import org.luckypray.dexkit.query.FindMethod;
 import org.luckypray.dexkit.query.enums.StringMatchType;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
 import org.luckypray.dexkit.result.MethodData;
+import org.luckypray.dexkit.result.MethodDataList;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -18,7 +19,6 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,10 +26,15 @@ import java.util.Properties;
 import java.util.zip.ZipFile;
 
 /**
- * 目标方法定位：已知版本映射 → 未混淆类名 → DexKit 字符串锚点。
+ * 目标方法定位：外部覆盖 → 缓存 → 已知版本映射 → 未混淆类名 → DexKit 字符串锚点。
  *
- * <p>Eta release 经过 R8 混淆，类名不可依赖；方法体里的字符串常量仍然保留，
+ * <p>Eta 与 Eta Flat 的 release 都经过 R8 混淆，类名不可依赖；方法体里的字符串常量仍然保留，
  * 因此字符串锚点 + 形态校验是最稳定的定位方式。</p>
+ *
+ * <p>两者的 release 包名相同，flavor 由 {@link TargetFlavor} 先行判定：
+ * Eta Flat 没有 {@code SubagentContextEnvelope} / {@code SubagentToolGuard}，
+ * 也没有 {@code delegation_depth} 文案，所以子代理两个目标在 Eta Flat 上直接标记
+ * {@code unsupported}，不参与缺失统计、也不会触发一键修复脚本。</p>
  */
 public final class TargetResolver {
     private TargetResolver() {}
@@ -40,8 +45,7 @@ public final class TargetResolver {
     public static final String GROUP_PERMISSION = "permission";
     public static final String GROUP_SUBAGENT = "subagent";
 
-    private static final long KNOWN_VERSION_CODE = 2026121601L; // Eta 4.0.2
-
+    /** 上游 Eta 4.0.2 的已知混淆描述符（Eta Flat 4.7.2 的 R8 映射不同，不适用）。 */
     private static final Map<String, String> KNOWN_402 = new HashMap<>();
     static {
         KNOWN_402.put("prompt.messages",
@@ -61,7 +65,14 @@ public final class TargetResolver {
         public String apkPath;
         public File cacheDir;
         public long versionCode;
+        /** 当前注入的目标包名（release / coexist / dev）。 */
+        public String packageName;
+        /** {@link TargetFlavor} 判定结果。 */
+        public String flavor = TargetFlavor.UNKNOWN;
+        public String flavorSource = "none";
     }
+
+    // ---------------- 各目标 ----------------
 
     public static Method resolvePromptMessages(Context ctx) {
         return resolve(ctx, "prompt.messages", "prompt", "系统提示词注入点",
@@ -78,6 +89,42 @@ public final class TargetResolver {
                         { "<principles>", "<tool_routing>" },
                         { "</gui>", "</style>" },
                         { "手机状态、个人记录或实时信息" },
+                        { "<roleplay_boundary>", "<identity>" },
+                        { "<tool_routing>", "</gui>" },
+                        // Eta Flat 把提示词正文搬进了 buildCoreSystemPrompt，
+                        // buildSystemMessages 体内只剩下面这几个常量（R8 内联 const val 后）。
+                        { "memory_get", "skills_read" },
+                        { "app_inspect", "subagent" },
+                        { "memory_get" },
+                        { "skills_read" },
+                });
+    }
+
+    /**
+     * 核心系统提示词构建点（返回 String）。
+     *
+     * <p>Eta Flat 把提示词正文拆进了 {@code buildCoreSystemPrompt}，
+     * {@code buildSystemMessages} 本身可能不含任何字符串常量，DexKit 锚点落在
+     * {@code buildSystemMessages} 上会失配。这个目标专门兜住那种结构：
+     * 直接改写返回的 String，覆盖范围与改写整个 system 消息列表等价。</p>
+     */
+    public static Method resolvePromptCore(Context ctx) {
+        return resolve(ctx, "prompt.core", "prompt", "核心系统提示词改写点",
+                new Validator() {
+                    @Override
+                    public boolean ok(Method m) {
+                        if (m.getReturnType() != String.class) return false;
+                        Class<?>[] p = m.getParameterTypes();
+                        // 上游 9 参 / Eta Flat 10 参；两者第 2 个参数都是 rootAvailable: Boolean。
+                        return p.length >= 8 && p.length <= 10 && p[1] == boolean.class;
+                    }
+                },
+                "io.github.mangi.eta.agent.model.AgentPromptBuilder", "buildCoreSystemPrompt", 10,
+                new String[][] {
+                        { "<identity>", "<principles>" },
+                        { "<identity>", "</style>" },
+                        { "<principles>", "手机状态、个人记录或实时信息" },
+                        { "<roleplay_boundary>", "<identity>" },
                 });
     }
 
@@ -94,6 +141,7 @@ public final class TargetResolver {
                 new String[][] {
                         { "已重试", "已保留此前完成的工具结果" },
                         { "已重试" },
+                        { "已保留此前完成的工具结果" },
                         { "MODEL_RETRY" },
                 });
     }
@@ -105,9 +153,32 @@ public final class TargetResolver {
                     public boolean ok(Method m) {
                         if (m.getReturnType() != void.class) return false;
                         Class<?>[] p = m.getParameterTypes();
-                        if (p.length == 2 && p[1] == int.class) return true;      // R8 默认参数桥接
-                        if (p.length == 3 && p[0] == boolean.class
-                                && p[1] == boolean.class && p[2] == boolean.class) return true; // 未混淆
+                        // R8 默认参数桥接：(self, int mask)
+                        if (p.length == 2 && p[1] == int.class) return true;
+                        // 未混淆：上游 compact(force, final) / Eta Flat compact(force, final, retainRecentTail)
+                        if (p.length >= 2 && p.length <= 3) {
+                            boolean allBool = true;
+                            for (Class<?> t : p) {
+                                if (t != boolean.class) { allBool = false; break; }
+                            }
+                            if (allBool) return true;
+                        }
+                        // R8 保留默认参数时的桥接：(ZZZI) / (ZZI)
+                        if (p.length >= 3 && p.length <= 4 && p[p.length - 1] == int.class) {
+                            boolean allBool = true;
+                            for (int i = 0; i < p.length - 1; i++) {
+                                if (p[i] != boolean.class) { allBool = false; break; }
+                            }
+                            if (allBool) return true;
+                        }
+                        // Kotlin compact$default 静态桥接：(Session, ZZZ, I, Object)
+                        if (p.length == 6
+                                && p[0] == m.getDeclaringClass()
+                                && p[1] == boolean.class && p[2] == boolean.class
+                                && p[3] == boolean.class && p[4] == int.class
+                                && p[5] == Object.class) {
+                            return true;
+                        }
                         return false;
                     }
                 },
@@ -115,6 +186,7 @@ public final class TargetResolver {
                 new String[][] {
                         { "CONTEXT_CHECKPOINT_FAILED" },
                         { "CONTEXT_SUMMARY_FAILED" },
+                        { "CONTEXT_CHECKPOINT_FAILED", "CONTEXT_SUMMARY_FAILED" },
                         { "CONTEXT_NOT_COMPACTABLE" },
                 });
     }
@@ -134,10 +206,16 @@ public final class TargetResolver {
                         { "agent_terminal_tools", "agent_browser_tools", "agent_subagent_enabled" },
                         { "agent_terminal_tools", "agent_browser_tools" },
                         { "agent_auto_compaction_enabled", "agent_subagent_enabled" },
+                        { "agent_terminal_tools", "agent_virtual_display_enabled" },
                 });
     }
 
     public static Method resolveSubagentEnvelope(Context ctx) {
+        if (!TargetFlavor.subagentDepthSupported(ctx == null ? null : ctx.flavor)) {
+            recordUnsupported("subagent.envelope", "子代理上下文信封",
+                    "Eta Flat 无 SubagentContextEnvelope 与 delegation_depth 文案，深度提升不适用");
+            return null;
+        }
         return resolve(ctx, "subagent.envelope", "subagent", "子代理上下文信封",
                 new Validator() {
                     @Override
@@ -156,6 +234,12 @@ public final class TargetResolver {
     }
 
     public static Method resolveSubagentGuard(Context ctx) {
+        if (!TargetFlavor.subagentDepthSupported(ctx == null ? null : ctx.flavor)) {
+            recordUnsupported("subagent.guard", "子代理嵌套守卫",
+                    "Eta Flat 用 SubagentProfile.FORBIDDEN_TOOLS 与子配置 subagentTools=false "
+                            + "结构性禁止嵌套，无独立守卫方法可 Hook");
+            return null;
+        }
         Method m = resolve(ctx, "subagent.guard", "subagent", "子代理嵌套守卫",
                 new Validator() {
                     @Override
@@ -169,11 +253,17 @@ public final class TargetResolver {
                 "io.github.mangi.eta.agent.subagent.SubagentToolGuard", "evaluate", 3,
                 new String[][] { null });
         if (m == null) {
-            HookRuntime.recordResolution("subagent.guard", "subagent", "子代理嵌套守卫",
-                    HookRuntime.STATE_UNSUPPORTED, "Eta release 中守卫被内联，仅 Debug 可 Hook",
-                    null, "none");
+            recordUnsupported("subagent.guard", "子代理嵌套守卫",
+                    "Eta release 中守卫被内联，仅 Debug 可 Hook");
         }
         return m;
+    }
+
+    private static void recordUnsupported(String id, String description, String detail) {
+        HookRuntime.recordResolution(id, GROUP_SUBAGENT, description,
+                HookRuntime.STATE_UNSUPPORTED, detail, null, "none");
+        HookRuntime.recordHook(id, GROUP_SUBAGENT, description,
+                HookRuntime.STATE_UNSUPPORTED, detail);
     }
 
     public static Method resolveSystemMessageConstructor(Class<?> systemClass) {
@@ -191,8 +281,8 @@ public final class TargetResolver {
         Method m = null;
         String source = null;
 
-        // 0) 外部覆盖 targets.json（Eta 升级后由 reanchor.py 生成，优先级最高）
-        String override = TargetOverrides.get(id);
+        // 0) 外部覆盖 targets.json（升级后由 reanchor.py 生成，优先级最高）
+        String override = TargetOverrides.get(ctx.packageName, id);
         if (override != null) {
             try {
                 Method cand = Reflect.methodFromDescriptor(override, ctx.classLoader);
@@ -222,9 +312,9 @@ public final class TargetResolver {
             }
         }
 
-        // 2) 已知版本映射（不依赖 versionCode：应用 Android 可能把版本号读成 0；
-        //    依赖形态校验防止命错方法）
-        if (m == null && KNOWN_402.containsKey(id)) {
+        // 2) 已知版本映射（只对上游 Eta 4.0.2 生效；Eta Flat 的 R8 映射不同，
+        //    硬套会命中同名同形的无关方法）
+        if (m == null && TargetFlavor.usesKnown402(ctx.flavor) && KNOWN_402.containsKey(id)) {
             String d = KNOWN_402.get(id);
             try {
                 Method cand = Reflect.methodFromDescriptor(d, ctx.classLoader);
@@ -241,6 +331,10 @@ public final class TargetResolver {
             try {
                 Class<?> c = Class.forName(debugClass, false, ctx.classLoader);
                 Method cand = findByNameAndCount(c, debugMethod, debugParams);
+                if (cand == null) {
+                    // Eta Flat 与上游的参数个数可能不同，退一步只按名字找唯一方法
+                    cand = findByName(c, debugMethod);
+                }
                 if (cand != null && validator.ok(cand)) {
                     m = cand;
                     source = "debug-name";
@@ -270,7 +364,7 @@ public final class TargetResolver {
 
         if (m == null) {
             HookRuntime.recordResolution(id, group, desc, HookRuntime.STATE_MISSING,
-                    "未找到唯一目标（Eta 版本或结构可能已变化）", null, null);
+                    "未找到唯一目标（目标版本或结构可能已变化）", null, null);
             return null;
         }
         String key = Reflect.methodKey(m);
@@ -287,6 +381,17 @@ public final class TargetResolver {
             if (!m.getName().equals(name) || m.getParameterCount() != count) continue;
             if (m.isSynthetic() || m.isBridge()) continue;
             if (match != null) return null; // 不唯一时不猜
+            match = m;
+        }
+        return match;
+    }
+
+    private static Method findByName(Class<?> c, String name) {
+        Method match = null;
+        for (Method m : c.getDeclaredMethods()) {
+            if (!m.getName().equals(name)) continue;
+            if (m.isSynthetic() || m.isBridge()) continue;
+            if (match != null) return null;
             match = m;
         }
         return match;
@@ -319,6 +424,20 @@ public final class TargetResolver {
         }
         HookRuntime.log(Log.WARN, "dexkit " + id + " matches=" + count, null);
         return null;
+    }
+
+    /** APK 里是否存在使用该字符串常量的方法（flavor 探针用）。 */
+    public static boolean apkHasString(Context ctx, String needle) {
+        if (ctx == null || needle == null) return false;
+        DexKitBridge bridge = getBridge(ctx);
+        if (bridge == null) return false;
+        try {
+            MethodDataList found = TargetFlavor.findUsingString(bridge, needle);
+            return found != null && !found.isEmpty();
+        } catch (Throwable t) {
+            HookRuntime.log(Log.WARN, "apk string probe failed: " + needle, t);
+            return false;
+        }
     }
 
     private static DexKitBridge bridge;
@@ -396,9 +515,11 @@ public final class TargetResolver {
         }
     }
 
+    /** 缓存按「包名 + versionCode」隔离，避免 coexist / dev / release 互相串味。 */
     private static File cacheFile(Context ctx) {
         if (!ctx.cacheDir.exists()) ctx.cacheDir.mkdirs();
-        return new File(ctx.cacheDir, "resolved-" + ctx.versionCode + ".properties");
+        String pkg = ctx.packageName == null ? "unknown" : ctx.packageName;
+        return new File(ctx.cacheDir, "resolved-" + pkg + "-" + ctx.versionCode + ".properties");
     }
 
     private static String readCache(Context ctx, String key) {
@@ -430,5 +551,22 @@ public final class TargetResolver {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 目标列表（供状态页与修复脚本使用）。 */
+    public static List<String> targetIds() {
+        List<String> out = new ArrayList<>();
+        out.add("prompt.messages");
+        out.add("prompt.core");
+        out.add("retry.complete");
+        out.add("compaction.compact");
+        out.add("permission.permissions");
+        out.add("subagent.envelope");
+        out.add("subagent.guard");
+        return out;
+    }
+
+    static boolean isStatic(Method m) {
+        return Modifier.isStatic(m.getModifiers());
     }
 }

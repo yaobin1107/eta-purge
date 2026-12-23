@@ -20,8 +20,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 56 项注入/清洗补丁表（assets/patches.json）。
- * UI 进程与注入进程各自加载一次；数据与 dsh-purge 的提示词/工具清洗项对齐并按 Eta 文本适配。
+ * 注入/清洗补丁表（assets/patches.json）。
+ * UI 进程与注入进程各自加载一次；数据与 dsh-purge 的提示词/工具清洗项对齐并按 Eta 文本适配，
+ * 每条 pattern 同时覆盖上游 Eta 4.0.2 与 Eta Flat 4.7.x 的措辞。
  */
 public final class PatchTable {
     private PatchTable() {}
@@ -177,7 +178,8 @@ public final class PatchTable {
     /** 供 WebUI 使用的定义列表（不含命中状态）。 */
     public static JSONArray toJson() {
         JSONArray arr = new JSONArray();
-        for (Item it : cached) {
+        // 走 items() 而不是直接读 cached：规则覆盖文件变化后需要先重载。
+        for (Item it : items()) {
             try {
                 JSONObject o = new JSONObject();
                 o.put("id", it.id);
@@ -186,6 +188,8 @@ public final class PatchTable {
                 o.put("name", it.name);
                 o.put("desc", it.desc);
                 o.put("type", it.type);
+                // WebUI 用它渲染「被 #N 覆盖」的提示，此前缺失导致该提示永远不生效。
+                o.put("coveredBy", it.coveredBy);
                 arr.put(o);
             } catch (Throwable ignored) {
             }

@@ -54,6 +54,23 @@ public final class HookRuntime {
     private static volatile String installError = "";
     private static volatile String contextSource = "";
 
+    /** 目标 flavor（eta / etaflat / unknown）及其判定来源，由 HookInstaller 写入。 */
+    private static volatile String targetFlavor = TargetFlavor.UNKNOWN;
+    private static volatile String targetFlavorSource = "none";
+
+    public static void setTargetFlavor(String flavor, String source) {
+        targetFlavor = flavor == null ? TargetFlavor.UNKNOWN : flavor;
+        targetFlavorSource = source == null ? "none" : source;
+    }
+
+    public static String targetFlavor() {
+        return targetFlavor;
+    }
+
+    public static String targetFlavorSource() {
+        return targetFlavorSource;
+    }
+
     /* ---- 状态落盘 / 版本来源（字段前置声明，避免后向引用导致初始化顺序歧义） ---- */
     private static volatile String statusFilePath;
     private static volatile String statusWriteError = "";
@@ -65,7 +82,7 @@ public final class HookRuntime {
     /** 模块自有目录：应用外部目录，无需额外权限，Eta 有全盘访问可读。 */
     public static final String SHARED_ROOT = "/sdcard/Android/data/io.github.etapurge/files";
     public static final String SHARED_ROOT_ALT = "/storage/emulated/0/Android/data/io.github.etapurge/files";
-    /** 目标应用（Eta）的外部目录：注入进程在这里有写权限，状态实际落盘于此。 */
+    /** 目标应用（Eta / Eta Flat release）的外部目录：注入进程在这里有写权限，状态实际落盘于此。 */
     public static final String TARGET_FILES_DIR = "/sdcard/Android/data/io.github.mangi.eta/files";
     public static final String TARGET_FILES_DIR_ALT = "/storage/emulated/0/Android/data/io.github.mangi.eta/files";
     /** 旧目录 1：sdcard 根下包名目录（迁移来源，只读兼容）。 */
@@ -81,10 +98,21 @@ public final class HookRuntime {
     public static final String LEGACY_LOG_FILE = LEGACY_ROOT + "/hook.log";
     public static final String LEGACY_CONFIG_FILE = LEGACY_ROOT + "/config.json";
 
-    /** 依次尝试的候选目录（新目录 → 应用外部目录 → 旧目录）。 */
+    /** 当前注入的目标包名（release / coexist / dev）；未设置时回退主包。 */
+    private static volatile String targetPackage = PurgeConfig.TARGET_PACKAGE;
+
+    public static void setTargetPackage(String pkg) {
+        targetPackage = (pkg == null || pkg.isEmpty()) ? PurgeConfig.TARGET_PACKAGE : pkg;
+    }
+
+    public static String targetPackage() {
+        return targetPackage;
+    }
+
+    /** 依次尝试的候选目录（当前宿主外部目录 → 各目标包外部目录 → 模块目录 → 旧目录）。 */
     public static java.util.List<String> candidateDirs() {
         java.util.List<String> out = new java.util.ArrayList<>();
-        // 注入进程跑在目标应用（Eta）的 uid 下，Android scoped storage 不允许它
+        // 注入进程跑在目标应用的 uid 下，Android scoped storage 不允许它
         // 在 io.github.etapurge 的外部目录里创建/写入文件。因此首选目标应用自己的
         // getExternalFilesDir()，模块 UI 侧按同一路径读取。
         try {
@@ -94,6 +122,17 @@ public final class HookRuntime {
                 if (ext != null) out.add(ext.getAbsolutePath());
             }
         } catch (Throwable ignored) {
+        }
+        // 当前包排最前，其余变体随后：coexist / dev 与 release 的状态必须分开落盘。
+        String current = targetPackage;
+        if (current != null && !current.isEmpty()) {
+            out.add("/sdcard/Android/data/" + current + "/files");
+            out.add("/storage/emulated/0/Android/data/" + current + "/files");
+        }
+        for (String pkg : PurgeConfig.TARGET_PACKAGES) {
+            if (pkg.equals(current)) continue;
+            out.add("/sdcard/Android/data/" + pkg + "/files");
+            out.add("/storage/emulated/0/Android/data/" + pkg + "/files");
         }
         out.add(TARGET_FILES_DIR);
         out.add(TARGET_FILES_DIR_ALT);
@@ -447,7 +486,7 @@ public final class HookRuntime {
         try {
             Context c = hostContext;
             if (c != null) {
-                PackageInfo pi = c.getPackageManager().getPackageInfo(PurgeConfig.TARGET_PACKAGE, 0);
+                PackageInfo pi = c.getPackageManager().getPackageInfo(targetPackage, 0);
                 return pi.versionName == null ? "" : pi.versionName;
             }
         } catch (Throwable ignored) {
@@ -459,7 +498,7 @@ public final class HookRuntime {
         try {
             Context c = hostContext;
             if (c != null) {
-                PackageInfo pi = c.getPackageManager().getPackageInfo(PurgeConfig.TARGET_PACKAGE, 0);
+                PackageInfo pi = c.getPackageManager().getPackageInfo(targetPackage, 0);
                 return pi.getLongVersionCode();
             }
         } catch (Throwable ignored) {
@@ -502,6 +541,10 @@ public final class HookRuntime {
         try {
             o.put("process", processName);
             o.put("pid", android.os.Process.myPid());
+            o.put("targetPackage", targetPackage);
+            o.put("targetFlavor", targetFlavor);
+            o.put("targetFlavorSource", targetFlavorSource);
+            o.put("targetLabel", TargetFlavor.label(targetFlavor));
             o.put("moduleLoaded", moduleLoadedFlag);
             o.put("installError", installError);
             o.put("contextSource", contextSource);
@@ -548,6 +591,7 @@ public final class HookRuntime {
             o.put("patchHits", io.github.etapurge.hook.PatchEngine.hitsJson());
             o.put("patchTotal", io.github.etapurge.hook.PatchEngine.totalHits());
             o.put("patchScan", io.github.etapurge.hook.PatchEngine.scanStats());
+            o.put("patchCount", io.github.etapurge.hook.PatchEngine.count());
             JSONObject config = new JSONObject();
             SharedPreferences cp = prefs();
             config.put(PurgeConfig.KEY_MASTER, PurgeConfig.getBool(cp, PurgeConfig.KEY_MASTER));
@@ -649,7 +693,7 @@ public final class HookRuntime {
     /** 当前注入进程是否为目标主进程（非 :voice / :recognition 等辅助进程）。 */
     public static boolean isMainProcess() {
         String p = processName;
-        return p != null && p.equals(PurgeConfig.TARGET_PACKAGE);
+        return p != null && !p.isEmpty() && p.equals(targetPackage);
     }
 
     /** 最近一次状态落盘失败原因；空字符串表示成功。 */
@@ -684,27 +728,29 @@ public final class HookRuntime {
     }
 
     /**
-     * 目标缺失时生成一键修复脚本与说明，里面已经带好当前 Eta 的 APK 路径，
-     * 这样即使未处于注入状态，Eta 也只需执行一条命令即可完成校准。
+     * 目标缺失时生成一键修复脚本与说明，里面已经带好当前目标 APK 的路径，
+     * 这样即使未处于注入状态，也只需执行一条命令即可完成校准。
      */
     public static void writeRepairFiles(String apkPath, java.util.List<String> missingIds) {
         try {
             String dir = firstWritableDir();
             if (dir == null) return;
+            String pkg = targetPackage;
+            String overrides = TargetOverrides.fileNameFor(pkg);
             File sh = new File(dir, "repair.sh");
             StringBuilder b = new StringBuilder();
             b.append("#!/system/bin/sh\n");
             b.append("# Eta Purge 目标校准（只读取 APK 元数据并写一个 JSON，不改系统、不改应用）\n");
-            b.append("# 用途：Eta 升级后方法映射失效，重新生成 targets.json 供模块读取\n");
+            b.append("# 用途：目标升级后方法映射失效，重新生成 targets 映射供模块读取\n");
             b.append("APK=\"").append(apkPath == null ? "" : apkPath).append("\"\n");
-            b.append("OUT=\"").append(dir).append("/targets.json\"\n");
+            b.append("OUT=\"").append(dir).append("/").append(overrides).append("\"\n");
             b.append("SCRIPT=\"/sdcard/Download/DSH-Go/reanchor.py\"\n");
-            b.append("[ -f \"$APK\" ] || { echo \"找不到 Eta APK：$APK\"; exit 2; }\n");
+            b.append("[ -f \"$APK\" ] || { echo \"找不到目标 APK：$APK\"; exit 2; }\n");
             b.append("python3 -c \"import androguard\" 2>/dev/null || pip install --quiet androguard\n");
             b.append("python3 \"$SCRIPT\" \"$APK\" --out \"$OUT\" || exit 1\n");
             b.append("echo \"已写入 $OUT\"\n");
-            b.append("am force-stop io.github.mangi.eta 2>/dev/null || true\n");
-            b.append("echo \"请重新打开 Eta，然后查看 hook-status.json 的 source 是否为 override\"\n");
+            b.append("am force-stop ").append(pkg).append(" 2>/dev/null || true\n");
+            b.append("echo \"请重新打开目标应用，然后查看 hook-status.json 的 source 是否为 override\"\n");
             try (FileOutputStream os = new FileOutputStream(sh)) {
                 os.write(b.toString().getBytes(StandardCharsets.UTF_8));
             }
@@ -714,7 +760,9 @@ public final class HookRuntime {
             File md = new File(dir, "repair.md");
             StringBuilder m = new StringBuilder();
             m.append("# Eta Purge 目标校准\n\n");
-            m.append("当前 Eta：`").append(targetVersionName()).append("` (")
+            m.append("目标包：`").append(pkg).append("`（")
+                    .append(TargetFlavor.label(targetFlavor)).append("）\n\n");
+            m.append("当前版本：`").append(targetVersionName()).append("` (")
                     .append(targetVersionCode()).append(")\n\n");
             m.append("未定位到的目标：").append(missingIds).append("\n\n");
             m.append("## 一键修复\n\n```sh\nsh ").append(sh.getAbsolutePath()).append("\n```\n\n");
@@ -722,8 +770,8 @@ public final class HookRuntime {
             m.append("1. 安装依赖：`pip install androguard`\n");
             m.append("2. 生成映射：`python3 /sdcard/Download/DSH-Go/reanchor.py \"")
                     .append(apkPath == null ? "" : apkPath)
-                    .append("\" --out ").append(dir).append("/targets.json`\n");
-            m.append("3. 重新打开 Eta，确认 `hook-status.json` 中每项 `source` 为 `override`、`state` 为 `installed`\n");
+                    .append("\" --out ").append(dir).append("/").append(overrides).append("`\n");
+            m.append("3. 重新打开目标，确认 `hook-status.json` 中每项 `source` 为 `override`、`state` 为 `installed`\n");
             try (FileOutputStream os = new FileOutputStream(md)) {
                 os.write(m.toString().getBytes(StandardCharsets.UTF_8));
             }

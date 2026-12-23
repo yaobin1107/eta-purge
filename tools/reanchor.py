@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Eta Purge 目标锚点自动重定位（供 Eta 自己升级后使用，无需重新编译模块）。
+"""Eta Purge 目标锚点自动重定位（供目标应用自己升级后使用，无需重新编译模块）。
 
-用法（在 Eta 的 Linux 终端里）：
+用法（在目标的 Linux 终端里）：
     pip install androguard
     python3 reanchor.py /data/app/~~xxx/io.github.mangi.eta-xxx/base.apk \
-        --out /sdcard/io.github.etapurge/targets.json
+        --out /sdcard/Android/data/io.github.etapurge/files/targets.json
 
-原理：模块按 Eta versionCode 隔离缓存，升级后缓存失效；随后依次尝试
-① targets.json 覆盖 ② 已知版本映射 ③ 未混淆类名 ④ DexKit 字符串锚点。
-本脚本把第 ① 步需要的描述符自动算出来并铺好，模块重启 Eta 后即可命中。
+也可以按包写各自的覆盖文件（release / coexist / dev 互不覆盖）：
+    python3 reanchor.py <apk> --package io.github.mangi.eta.coexist
 
-退出码：0 = 五项全部定位成功；1 = 有缺失（会打印原因）。
+原理：模块按「包名 + versionCode」隔离缓存，升级后缓存失效；随后依次尝试
+① targets 覆盖 ② 缓存 ③ 已知版本映射（仅上游 Eta 4.0.2）④ 未混淆类名 ⑤ DexKit 字符串锚点。
+本脚本把第 ① 步需要的描述符自动算出来并铺好，模块重启目标后即可命中。
+
+变体判定：release 包名与上游 Eta 相同（io.github.mangi.eta），靠两个互斥字符串标记区分：
+    delegation_depth: 1/1  → 上游 Eta（有 SubagentContextEnvelope / SubagentToolGuard）
+    eta-gallery             → Eta Flat（无子代理信封/守卫，深度提升结构性不可用）
+
+退出码：0 = 必需目标全部定位成功；1 = 有缺失（会打印原因）。
 """
 import argparse
 import json
@@ -20,32 +27,79 @@ import sys
 import zipfile
 
 
+# 每个目标：锚点组（任一组全部命中即可）+ 与模块内 Validator 等价的形态校验。
 TARGETS = {
     "prompt.messages": {
         "desc": "系统提示词注入点 (AgentPromptBuilder.buildSystemMessages)",
-        "anchors": [["<identity>", "<principles>"], ["<principles>", "<tool_routing>"],
-                    ["</gui>", "</style>"], ["手机状态、个人记录或实时信息"]],
+        "required": True,
+        "anchors": [
+            ["<identity>", "<principles>"],
+            ["<principles>", "<tool_routing>"],
+            ["</gui>", "</style>"],
+            ["手机状态、个人记录或实时信息"],
+            ["<roleplay_boundary>", "<identity>"],
+            ["<tool_routing>", "</gui>"],
+            # Eta Flat：正文搬进 buildCoreSystemPrompt 后，buildSystemMessages 体内只剩这些常量
+            ["memory_get", "skills_read"],
+            ["app_inspect", "subagent"],
+            ["memory_get"],
+            ["skills_read"],
+        ],
+    },
+    "prompt.core": {
+        "desc": "核心系统提示词改写点 (AgentPromptBuilder.buildCoreSystemPrompt)",
+        "required": False,  # 兜底项：prompt.messages 命中时可以不装
+        "anchors": [
+            ["<identity>", "<principles>"],
+            ["<identity>", "</style>"],
+            ["<principles>", "手机状态、个人记录或实时信息"],
+            ["<roleplay_boundary>", "<identity>"],
+        ],
     },
     "retry.complete": {
         "desc": "模型响应重试点 (AgentModelRetry.complete)",
-        "anchors": [["已重试", "已保留此前完成的工具结果"], ["已重试"], ["MODEL_RETRY"]],
+        "required": True,
+        "anchors": [
+            ["已重试", "已保留此前完成的工具结果"],
+            ["已重试"],
+            ["已保留此前完成的工具结果"],
+            ["MODEL_RETRY"],
+        ],
     },
     "compaction.compact": {
         "desc": "上下文压缩兜底点 (AgentContextSession.compact)",
-        "anchors": [["CONTEXT_CHECKPOINT_FAILED"], ["CONTEXT_SUMMARY_FAILED"],
-                    ["CONTEXT_NOT_COMPACTABLE"]],
+        "required": True,
+        "anchors": [
+            ["CONTEXT_CHECKPOINT_FAILED"],
+            ["CONTEXT_SUMMARY_FAILED"],
+            ["CONTEXT_CHECKPOINT_FAILED", "CONTEXT_SUMMARY_FAILED"],
+            ["CONTEXT_NOT_COMPACTABLE"],
+        ],
     },
     "permission.permissions": {
         "desc": "运行时权限策略点 (AgentRuntimePolicy.permissions)",
-        "anchors": [["agent_terminal_tools", "agent_browser_tools", "agent_subagent_enabled"],
-                    ["agent_terminal_tools", "agent_browser_tools"],
-                    ["agent_auto_compaction_enabled", "agent_subagent_enabled"]],
+        "required": True,
+        "anchors": [
+            ["agent_terminal_tools", "agent_browser_tools", "agent_subagent_enabled"],
+            ["agent_terminal_tools", "agent_browser_tools"],
+            ["agent_auto_compaction_enabled", "agent_subagent_enabled"],
+            ["agent_terminal_tools", "agent_virtual_display_enabled"],
+        ],
     },
     "subagent.envelope": {
         "desc": "子代理上下文信封 (SubagentContextEnvelope.wrapInitialPrompt)",
+        "required": False,  # Eta Flat 上结构性不存在
         "anchors": [["delegation_depth: 1/1"], ["delegation_depth:"], ["subagent_context>"]],
     },
+    "subagent.guard": {
+        "desc": "子代理嵌套守卫 (SubagentToolGuard.evaluate)",
+        "required": False,
+        "anchors": [[]],
+    },
 }
+
+MARK_ETA = "delegation_depth: 1/1"
+MARK_ETA_FLAT = "eta-gallery"
 
 
 def parse_desc(desc):
@@ -72,24 +126,45 @@ def parse_desc(desc):
     return cls, name, out, ret
 
 
-def validate(target_id, desc, method_desc, method_name):
-    """与模块 TargetResolver 里的 Validator 等价。"""
+def validate(target_id, desc):
+    """与模块 TargetResolver 里的 Validator 等价（按 JVM 描述符形态判断）。"""
     try:
-        cls, name, params, ret = parse_desc(method_desc if method_desc else "")
+        cls, name, params, ret = parse_desc(desc)
     except Exception:
         return False
     if target_id == "prompt.messages":
-        return len(params) == 9
+        return len(params) == 9 and ret.startswith("L") and ret.endswith(";")
+    if target_id == "prompt.core":
+        # 返回 String；上游 9 参 / Eta Flat 10 参，第 2 个参数是 rootAvailable: Boolean
+        return (ret == "Ljava/lang/String;"
+                and 8 <= len(params) <= 10
+                and params[1] == "Z")
     if target_id == "retry.complete":
         return len(params) == 7 and params[0] == "I" and ret != "V"
     if target_id == "compaction.compact":
-        if ret == "V" or len(params) < 2 or len(params) > 3:
+        if ret != "V":
             return False
-        return params[-1] == "I"
+        # (X, I) R8 默认参数桥接
+        if len(params) == 2 and params[1] == "I":
+            return True
+        # (ZZ) / (ZZZ) 未混淆
+        if 2 <= len(params) <= 3 and all(p == "Z" for p in params):
+            return True
+        # (ZZI) / (ZZZI) R8 保留默认参数
+        if 3 <= len(params) <= 4 and params[-1] == "I" and all(p == "Z" for p in params[:-1]):
+            return True
+        # compact$default 静态桥接：(Session, ZZZ, I, Object)
+        if (len(params) == 6 and params[0] == cls and params[1:4] == ["Z", "Z", "Z"]
+                and params[4] == "I" and params[5] == "Ljava/lang/Object;"):
+            return True
+        return False
     if target_id == "permission.permissions":
         return len(params) == 1 and params[0] == "Landroid/content/SharedPreferences;"
     if target_id == "subagent.envelope":
-        return len(params) >= 7 and ret == "Ljava/lang/String;"
+        return len(params) >= 8 and ret == "Ljava/lang/String;"
+    if target_id == "subagent.guard":
+        return (len(params) == 3 and params[0] == "Ljava/lang/String;"
+                and params[1] == "Ljava/lang/String;" and params[2] == "Z")
     return False
 
 
@@ -125,8 +200,15 @@ def main():
     ap.add_argument("apk")
     ap.add_argument("--out",
                     default="/sdcard/Android/data/io.github.etapurge/files/targets.json")
+    ap.add_argument("--package", default="",
+                    help="写 targets.<包名>.json（release / coexist / dev 各一份，互不覆盖）")
     ap.add_argument("--print-java", action="store_true")
     args = ap.parse_args()
+
+    out_path = args.out
+    if args.package:
+        base = os.path.dirname(out_path) or "."
+        out_path = os.path.join(base, "targets.%s.json" % args.package)
 
     try:
         from androguard.core.dex import DEX
@@ -147,6 +229,7 @@ def main():
 
     # 收集 (方法描述符) -> 字符串集合
     per_method = []  # (descriptor, name, strings)
+    all_strings = set()
     for dn in dex_names:
         d = DEX(z.read(dn))
         for c in d.get_classes():
@@ -154,20 +237,38 @@ def main():
                 strings = method_strings(m)
                 if not strings:
                     continue
+                all_strings |= strings
                 per_method.append((m.get_class_name() + "->" + m.get_name() + m.get_descriptor(),
                                    m.get_name(), strings))
     print(f"扫描 {len(dex_names)} 个 dex，含字符串常量方法 {len(per_method)} 个")
 
+    has_eta = any(MARK_ETA in s for s in all_strings)
+    has_flat = any(MARK_ETA_FLAT in s for s in all_strings)
+    if has_eta and not has_flat:
+        flavor = "eta"
+    elif has_flat and not has_eta:
+        flavor = "etaflat"
+    elif has_eta and has_flat:
+        flavor = "etaflat(both-markers)"
+    else:
+        flavor = "unknown"
+    print(f"变体判定：{flavor}（{MARK_ETA}={has_eta}，{MARK_ETA_FLAT}={has_flat}）")
+
     result = {}
     problems = []
     for target_id, spec in TARGETS.items():
+        if flavor.startswith("etaflat") and target_id.startswith("subagent."):
+            print(f"[N/A] {target_id}：Eta Flat 结构性不存在，模块会标记为 unsupported")
+            continue
         found = None
         for anchors in spec["anchors"]:
-            hits = [(desc, name) for (desc, name, strings) in per_method
+            if not anchors:
+                continue
+            hits = [desc for (desc, name, strings) in per_method
                     if all(any(a in s for s in strings) for a in anchors)
-                    and validate(target_id, desc, desc, name)]
+                    and validate(target_id, desc)]
             if len(hits) == 1:
-                found = hits[0][0]
+                found = hits[0]
                 break
             elif len(hits) > 1:
                 problems.append(f"{target_id}: 锚点 {anchors} 命中 {len(hits)} 个，需人工确认")
@@ -176,25 +277,28 @@ def main():
             result[target_id] = found
             print(f"[OK] {target_id}: {found}")
         else:
-            print(f"[MISS] {target_id} ({spec['desc']})：所有锚点组都没唯一命中")
+            tag = "[MISS]" if spec["required"] else "[OPT-MISS]"
+            print(f"{tag} {target_id} ({spec['desc']})：所有锚点组都没唯一命中")
 
-    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    with open(args.out, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=1)
-    print("已写入 " + args.out)
+    print("已写入 " + out_path)
 
     if args.print_java:
-        print("\n// 可直接替换 TargetResolver.KNOWN_402 的值")
+        print("\n// 可直接替换 TargetResolver.KNOWN_402 的值（仅上游 Eta 4.0.2 适用）")
         for k, v in result.items():
             print(f'KNOWN_402.put("{k}",\n        "{v}");')
 
     for p in problems:
         print("注意：" + p)
-    missing = [k for k in TARGETS if k not in result]
+    missing = [k for k, spec in TARGETS.items()
+               if spec["required"] and k not in result
+               and not (flavor.startswith("etaflat") and k.startswith("subagent."))]
     if missing:
         print("缺失项：" + ", ".join(missing) + " —— 把本文件与 hook.log 一起交给维护者")
         return 1
-    print("全部 5 项定位成功：强停 Eta 再打开，状态页应显示 source=override")
+    print("必需目标全部定位成功：强停目标再打开，状态页应显示 source=override")
     return 0
 
 

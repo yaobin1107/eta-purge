@@ -14,21 +14,30 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
-/** 共享的规则快照文件，供 UI 与 Eta 注入进程共同读取。 */
+/** 共享的规则快照文件，供 UI 与目标注入进程共同读取。 */
 public final class RuleStore {
     public static final String FILE_NAME = "rules.json";
     private static final String LEGACY_NAME = "etapurge-rules.json";
-    private static final String[] DIRS = {
-            // 注入进程跑在 Eta uid 下，只能写 Eta 自己的外部目录；
-            // 这里必须把该目录排在前面，否则永远命中模块目录里的旧快照。
-            "/sdcard/Android/data/io.github.mangi.eta/files",
-            "/storage/emulated/0/Android/data/io.github.mangi.eta/files",
-            ConfigSync.SHARED_CONFIG_DIR,
-            ConfigSync.SHARED_CONFIG_DIR_ALT,
-            "/sdcard/io.github.etapurge",
-            "/sdcard/Download/DSH-Go"
-    };
+    /** 规则表本身按 flavor 无关（每条 pattern 同时覆盖两个变体的措辞），所以全局一份即可。 */
+    private static final String[] DIRS = buildDirs();
     private static final int MAX_BYTES = 2 * 1024 * 1024;
+
+    /**
+     * 候选目录。注入进程跑在目标 uid 下，只能写目标自己的外部目录，
+     * 因此三个目标包目录必须排在模块目录之前，否则永远命中模块目录里的旧快照。
+     */
+    private static String[] buildDirs() {
+        java.util.List<String> dirs = new java.util.ArrayList<>();
+        for (String pkg : PurgeConfig.TARGET_PACKAGES) {
+            dirs.add("/sdcard/Android/data/" + pkg + "/files");
+            dirs.add("/storage/emulated/0/Android/data/" + pkg + "/files");
+        }
+        dirs.add(ConfigSync.SHARED_CONFIG_DIR);
+        dirs.add(ConfigSync.SHARED_CONFIG_DIR_ALT);
+        dirs.add("/sdcard/io.github.etapurge");
+        dirs.add("/sdcard/Download/DSH-Go");
+        return dirs.toArray(new String[0]);
+    }
 
     private RuleStore() {}
 

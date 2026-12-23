@@ -85,9 +85,28 @@ public final class UpdateManager {
         return o;
     }
 
+    /** 当前设备上已安装的目标包（按作用域顺序）；没有则回退主包。 */
+    public static java.util.List<String> installedTargets(Context ctx) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String pkg : PurgeConfig.TARGET_PACKAGES) {
+            try {
+                ctx.getPackageManager().getPackageInfo(pkg, 0);
+                out.add(pkg);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (out.isEmpty()) out.add(PurgeConfig.TARGET_PACKAGE);
+        return out;
+    }
+
+    /** 状态页展示用的主目标：第一个已安装的目标包。 */
+    public static String primaryTarget(Context ctx) {
+        return installedTargets(ctx).get(0);
+    }
+
     public static String etaVersionName(Context ctx) {
         try {
-            return ctx.getPackageManager().getPackageInfo(PurgeConfig.TARGET_PACKAGE, 0).versionName;
+            return ctx.getPackageManager().getPackageInfo(primaryTarget(ctx), 0).versionName;
         } catch (Throwable t) {
             return "";
         }
@@ -95,21 +114,32 @@ public final class UpdateManager {
 
     public static long etaVersionCode(Context ctx) {
         try {
-            return ctx.getPackageManager().getPackageInfo(PurgeConfig.TARGET_PACKAGE, 0).getLongVersionCode();
+            return ctx.getPackageManager().getPackageInfo(primaryTarget(ctx), 0).getLongVersionCode();
         } catch (Throwable t) {
             return 0L;
         }
     }
 
+    private static String keyCode(String pkg) {
+        return PurgeConfig.KEY_LAST_ETA_VERSION_CODE + ":" + pkg;
+    }
+
+    private static String keyName(String pkg) {
+        return PurgeConfig.KEY_LAST_ETA_VERSION_NAME + ":" + pkg;
+    }
+
     /** 读取“Eta 已升级、待重新校准”的提示状态。 */
+    /** 读取「某个目标包已升级、待重新校准」的提示状态（按包记录，互不覆盖）。 */
     public static JSONObject etaChange(Context ctx) {
         JSONObject o = new JSONObject();
         try {
+            String pkg = primaryTarget(ctx);
             SharedPreferences p = upd(ctx);
-            o.put("pending", p.getBoolean("eta_changed_pending", false));
-            o.put("from", p.getString("eta_changed_from", ""));
-            o.put("to", p.getString("eta_changed_to", ""));
-            o.put("at", p.getLong("eta_changed_at", 0L));
+            o.put("packageName", pkg);
+            o.put("pending", p.getBoolean("eta_changed_pending:" + pkg, false));
+            o.put("from", p.getString("eta_changed_from:" + pkg, ""));
+            o.put("to", p.getString("eta_changed_to:" + pkg, ""));
+            o.put("at", p.getLong("eta_changed_at:" + pkg, 0L));
             o.put("currentName", etaVersionName(ctx));
             o.put("currentCode", etaVersionCode(ctx));
         } catch (Throwable ignored) {
@@ -119,38 +149,61 @@ public final class UpdateManager {
 
     public static void clearEtaChange(Context ctx) {
         try {
-            upd(ctx).edit().putBoolean("eta_changed_pending", false).apply();
+            SharedPreferences.Editor ed = upd(ctx).edit();
+            for (String pkg : PurgeConfig.TARGET_PACKAGES) {
+                ed.putBoolean("eta_changed_pending:" + pkg, false);
+            }
+            // 兼容 1.8.x 的单目标键
+            ed.putBoolean("eta_changed_pending", false);
+            ed.apply();
         } catch (Throwable ignored) {
         }
     }
 
-    /** 检测 Eta 版本是否变化（Eta 升级后 Hook 锚点需要重新解析）。 */
+    /** 检测目标版本是否变化（升级后 Hook 锚点需要重新解析）。按包分别记录。 */
     public static JSONObject noteEtaVersion(Context ctx) {
         JSONObject out = new JSONObject();
         try {
-            String name = etaVersionName(ctx);
-            long code = etaVersionCode(ctx);
             SharedPreferences p = upd(ctx);
-            long lastCode = p.getLong(PurgeConfig.KEY_LAST_ETA_VERSION_CODE, 0L);
-            String lastName = p.getString(PurgeConfig.KEY_LAST_ETA_VERSION_NAME, "");
-            boolean changed = lastCode != 0L && lastCode != code;
-            if (lastCode != code || !lastName.equals(name)) {
-                p.edit().putLong(PurgeConfig.KEY_LAST_ETA_VERSION_CODE, code)
-                        .putString(PurgeConfig.KEY_LAST_ETA_VERSION_NAME, name).apply();
+            SharedPreferences.Editor ed = p.edit();
+            boolean anyChanged = false;
+            String changedPkg = "";
+            String changedFrom = "";
+            String changedTo = "";
+            for (String pkg : installedTargets(ctx)) {
+                String name;
+                long code;
+                try {
+                    PackageInfo pi = ctx.getPackageManager().getPackageInfo(pkg, 0);
+                    name = pi.versionName == null ? "" : pi.versionName;
+                    code = pi.getLongVersionCode();
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                long lastCode = p.getLong(keyCode(pkg), 0L);
+                String lastName = p.getString(keyName(pkg), "");
+                boolean changed = lastCode != 0L && lastCode != code;
+                if (lastCode != code || !lastName.equals(name)) {
+                    ed.putLong(keyCode(pkg), code).putString(keyName(pkg), name);
+                }
+                if (changed) {
+                    anyChanged = true;
+                    changedPkg = pkg;
+                    changedFrom = lastName + "(" + lastCode + ")";
+                    changedTo = name + "(" + code + ")";
+                    ed.putBoolean("eta_changed_pending:" + pkg, true)
+                            .putString("eta_changed_from:" + pkg, changedFrom)
+                            .putString("eta_changed_to:" + pkg, changedTo)
+                            .putLong("eta_changed_at:" + pkg, System.currentTimeMillis());
+                }
             }
-            out.put("changed", changed);
-            out.put("versionName", name);
-            out.put("versionCode", code);
-            out.put("previousVersionName", lastName);
-            out.put("previousVersionCode", lastCode);
-            if (changed) {
-                p.edit()
-                        .putBoolean("eta_changed_pending", true)
-                        .putString("eta_changed_from", lastName + "(" + lastCode + ")")
-                        .putString("eta_changed_to", name + "(" + code + ")")
-                        .putLong("eta_changed_at", System.currentTimeMillis())
-                        .apply();
-            }
+            ed.apply();
+            out.put("changed", anyChanged);
+            out.put("packageName", changedPkg);
+            out.put("versionName", etaVersionName(ctx));
+            out.put("versionCode", etaVersionCode(ctx));
+            out.put("previousVersionName", changedFrom);
+            out.put("previousVersionCode", 0L);
         } catch (Throwable ignored) {
         }
         return out;
