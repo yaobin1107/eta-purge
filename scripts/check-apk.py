@@ -70,13 +70,11 @@ def main():
             b"Lio/github/libxposed/service/XposedProvider;",
             b"Lio/github/libxposed/api/XposedModule;",
             b"etapurge.prompt.messages",
-            b"etapurge.prompt.core",
             b"etapurge.retry.complete",
             b"etapurge.compaction.compact",
             b"etapurge.permission.permissions",
             b"statusWriteError",
             b"moduleVersionSource",
-            b"targetFlavor",
         ]:
             if needle not in dex:
                 errors.append(f"dex 缺少 {needle.decode()}")
@@ -101,15 +99,10 @@ def main():
     if "META-INF/xposed/scope.list" in names:
         scope = [x.strip() for x in
                  z.read("META-INF/xposed/scope.list").decode().splitlines() if x.strip()]
-        expected_scope = [
-            "io.github.mangi.eta",
-            "io.github.mangi.eta.coexist",
-            "io.github.mangi.eta.dev",
-        ]
-        if scope != expected_scope:
-            errors.append(
-                f"scope.list 内容异常: {scope}（应为 {expected_scope}）"
-            )
+        # 1.9.0 起同时支持二改版 eta-flat 的共存包名
+        allowed = ["io.github.mangi.eta", "io.github.mangi.eta.coexist"]
+        if scope != allowed:
+            errors.append(f"scope.list 内容异常: {scope}（应为 {allowed}）")
 
     # Android 11+（targetSdk 30+）硬性要求：resources.arsc 必须 STORED 未压缩，
     # 且按 4 字节对齐；否则全新安装会报 INSTALL_FAILED_INVALID_APK / -124。
@@ -131,6 +124,7 @@ def main():
     if "classes.dex" in names:
         defined = _dex_defined_classes(z.read("classes.dex"))
         leaked = sorted(c for c in defined if "Lio/github/libxposed/api/" in c)
+        print(f"  [INFO] dex 定义的 libxposed-api 类: {len(leaked)} 个")
         if leaked:
             errors.append(
                 f"dex 里定义了 {len(leaked)} 个 io.github.libxposed.api.* 类"

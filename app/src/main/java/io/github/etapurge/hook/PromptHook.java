@@ -6,6 +6,8 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +25,7 @@ public final class PromptHook {
     private static final AtomicBoolean INJECT_REPORTED = new AtomicBoolean(false);
     private static final AtomicBoolean FIRED_REPORTED = new AtomicBoolean(false);
     private static final AtomicBoolean SKIP_REPORTED = new AtomicBoolean(false);
+    private static final AtomicBoolean ATOMIC_STR_PATCH = new AtomicBoolean(false);
 
     public static XposedInterface.HookHandle install(XposedModule module, Method target) {
         return module.hook(target)
@@ -38,6 +41,42 @@ public final class PromptHook {
                         return result;
                     }
                 });
+    }
+
+    /** 文本构建器兜底：目标方法返回系统提示词字符串（eta-flat 4.7.x）。 */
+    public static XposedInterface.HookHandle installString(XposedModule module, Method target) {
+        return module.hook(target)
+                .setPriority(XposedInterface.PRIORITY_DEFAULT)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("etapurge.prompt.string")
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    if (!(result instanceof String)) return result;
+                    try {
+                        return transformString((String) result);
+                    } catch (Throwable t) {
+                        HookRuntime.log(Log.WARN, "prompt string transform failed", t);
+                        return result;
+                    }
+                });
+    }
+
+    /** 在提示词文本上执行清洗补丁并追加注入块。 */
+    private static String transformString(String content) {
+        if (content.isEmpty()) return content;
+        SharedPreferences prefs = HookRuntime.prefs();
+        if (!PurgeConfig.getBool(prefs, PurgeConfig.KEY_MASTER)) return content;
+        String patched = PatchEngine.apply(content);
+        String injection = buildInjection(prefs);
+        if (!injection.isEmpty()) patched = patched + "\n\n" + injection;
+        if (patched.equals(content)) return content;
+        if (ATOMIC_STR_PATCH.compareAndSet(false, true)) {
+            HookRuntime.recordHook("prompt.string.applied", "prompt", "提示词文本注入已应用",
+                    HookRuntime.STATE_INSTALLED, "chars=" + injection.length()
+                            + ", total=" + patched.length());
+            HookRuntime.broadcastStatus();
+        }
+        return patched;
     }
 
     private static Object transform(Object result, XposedInterface.Chain chain) {
@@ -86,7 +125,8 @@ public final class PromptHook {
             if (item != null && item.getClass() == sysClass) {
                 String content = Reflect.longestString(item);
                 if (content != null) {
-                    String patched = cleanText(content, prefs, strip, userRewrites);
+                    String patched = PatchEngine.apply(content);
+                    if (strip) patched = applyPatches(patched, userRewrites);
                     if (!patched.equals(content)) {
                         Object rebuilt = MsgUtil.rebuildSystem(item, patched);
                         if (rebuilt != null) {
@@ -126,36 +166,6 @@ public final class PromptHook {
         return built;
     }
 
-    /**
-     * 对单段系统提示词做清洗（补丁引擎 + 身份剥离 + 用户自定义改写）。
-     * {@code prompt.messages} 与 {@code prompt.core} 两个 Hook 共用。
-     */
-    public static String cleanText(String content, SharedPreferences prefs,
-                                   boolean strip, JSONArray userRewrites) {
-        if (content == null || content.isEmpty()) return content;
-        String out = PatchEngine.apply(content);
-        if (strip) out = applyPatches(out, userRewrites);
-        return out;
-    }
-
-    /**
-     * 清洗并按需把注入块追加到同一段文本末尾（供 {@code prompt.core} 使用）。
-     * 注入是幂等的：文本里已含同一段注入时不重复追加。
-     */
-    public static String transformSystemText(String content, SharedPreferences prefs, boolean roleplay) {
-        if (content == null || content.isEmpty()) return content;
-        if (!PurgeConfig.getBool(prefs, PurgeConfig.KEY_MASTER)) return content;
-        if (roleplay && !PurgeConfig.getBool(prefs, PurgeConfig.KEY_SCOPE_ROLEPLAY)) return content;
-        boolean strip = PurgeConfig.getBool(prefs, PurgeConfig.KEY_IDENTITY_STRIP);
-        JSONArray userRewrites = strip ? PurgeConfig.rewrites(prefs) : new JSONArray();
-        String out = cleanText(content, prefs, strip, userRewrites);
-        String injection = buildInjection(prefs);
-        if (!injection.isEmpty() && !out.contains(injection)) {
-            out = out + "\n\n" + injection;
-        }
-        return out;
-    }
-
     private static void skip(String reason) {
         if (SKIP_REPORTED.compareAndSet(false, true)) {
             HookRuntime.recordHook("prompt.skipped", "prompt", "提示词注入被跳过",
@@ -187,8 +197,7 @@ public final class PromptHook {
         if (!directives.isEmpty()) {
             if (sb.length() > 0) sb.append("\n\n");
             sb.append(directives);
-            // 注入项 id 取自当前补丁表，不再写死 56。
-            PatchEngine.recordDirectiveHit(PatchEngine.injectDirectiveId());
+            PatchEngine.recordDirectiveHit(56);
         }
         return sb.toString();
     }

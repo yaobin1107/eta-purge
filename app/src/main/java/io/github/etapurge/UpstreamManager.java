@@ -3,17 +3,20 @@ package io.github.etapurge;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * 上游规则同步检测：本模块的补丁表与破甲稿基线来自 dsh-purge 1.8.22。
+ * 上游规则同步检测：本模块的 56 项补丁与破甲稿基线来自 dsh-purge 1.8.17。
  *
  * <p>上游发布新版本或改了 lib/patches 目录时，本模块的规则应跟进；这里只做“检测 + 提示”，
  * 不自动改写模块 APK。检测两路：
@@ -28,32 +31,37 @@ public final class UpstreamManager {
     public static final String REPO = "kingcharleslzy-ai/dsh-purge";
     public static final String REPO_URL = "https://github.com/" + REPO;
 
-    /**
-     * 本模块规则所依据的上游基线。
-     *
-     * <p>1.8.18 → 1.8.22 之间上游只改了宿主安装/换包/自检代码，
-     * {@code lib/patches} 六个源文件的 blob sha 与 1.8.18 逐字节一致，
-     * {@code lib/asset-table.js}（默认注入正文）、{@code lib/boost.js}、
-     * {@code lib/refusal-retry.js} 等提示词相关文件同样未变，
-     * 因此只需要把基线版本号与提交号推进到 1.8.22。</p>
-     */
-    public static final String BASELINE_VERSION = "1.8.22";
+    /** 本模块规则所依据的上游基线（1.8.24）。 */
+    public static final String BASELINE_VERSION = "1.9.4";
     public static final String BASELINE_COMMIT =
-            "170c715b3e1eaa994950b70b6c2ef04d131cf17b";
-    public static final String BASELINE_COMMIT_DATE = "2026-12-23T02:46:18+08:00";
+            "27ad5741f610f9cd07743df5fc94745916fbf7ec";
+    public static final String BASELINE_COMMIT_DATE = "2026-12-28T10:31:17+08:00";
     /** 六个补丁源文件的 blob sha（内容寻址，比提交号稳定）。 */
     public static final String[] BASELINE_BLOBS = {
-            "f7ca7f5319873fbb9a8c2c4deea96d84e0245016", // prompt.mjs
+            "b409da00c88d34cd5b8686ebeb63d320cf7377ad", // prompt.mjs
             "207d14bda1ca09fbb5bc595e91e0b1a773cb2b5a", // code.mjs
             "e0d4fb02735d065104bee1c782344c031b7cb545", // engine.mjs
-            "c64aa30dccc9db7c0c643a34f7843dc22f103ce2", // new-tools.mjs
-            "89af6aceb5f8ad1074ce4662d309fcb4abfa8ee8", // opt-in.mjs
+            "29f78a56ad3274db430ea1195d76fc7de9d47c78", // new-tools.mjs
+            "4393b011cde95e8fe9b127675fd43538de91f68b", // opt-in.mjs
             "ac6326e3436de99bbf5b9e64da15c0a4a93a36f4", // stability.mjs
     };
     /** 6 个补丁源文件按序拼接的 SHA-256（回退校验用）。 */
     public static final String BASELINE_FINGERPRINT =
-            "e1bfd9097983652f493e30cfac46b737efb0a1394159d8953558dd8e426e75b3";
+            "7662808d24236146aa9820e2a1f581bf6512380df0a24da51393244cfcba8408";
     public static final int BASELINE_PATCH_COUNT = 73;
+
+    /* ---- 「无限制模式」内容基线（1.9.4）：默认注入稿 / boost / unrestricted persona ---- */
+    public static final String BASELINE_PROMPT_SHA256 =
+            "3d0fd89d569fcc1c341066c8b88adadbd72c53574de66ddcc0374d14f998d58d";
+    public static final String BASELINE_BOOST_SHA256 =
+            "9adf6ed4cd379bef5a03aaf631010bc1eef7e14c5d65801566f51cf42d4655fa";
+    public static final String BASELINE_PERSONA_SHA256 =
+            "0a051dfda4769675cb5c5b431a28c811428c66b4f285c53b3ca57a0441cd4d3b";
+    public static final String BASELINE_REDTEAM_SHA256 =
+            "fe45efccf6553b7fcb80c16f3a21d84a22549ea3b6ae0054896dd0b416a06fde";
+    private static final String RAW_ROOT =
+            "https://raw.githubusercontent.com/" + REPO + "/master/";
+    public static final int MODULE_PATCH_COUNT = PatchEngineCount.COUNT;
 
     private static final String[] PATCH_FILES = {
             "prompt.mjs", "code.mjs", "engine.mjs", "new-tools.mjs", "opt-in.mjs", "stability.mjs",
@@ -66,13 +74,11 @@ public final class UpstreamManager {
         return ctx.getSharedPreferences(PurgeConfig.PREFS_UPDATE, Context.MODE_PRIVATE);
     }
 
-    /** 本模块当前补丁表条目数（不再写死 56）。 */
-    public static int modulePatchCount() {
-        try {
-            return PatchTable.items().size();
-        } catch (Throwable t) {
-            return 0;
-        }
+    /** 供索引常量使用（避免依赖 hook 包）。 */
+    private static final class PatchEngineCount {
+        static final int COUNT = 56;
+        /** 与 hook.PatchEngine.CAP 保持一致：规则包最大条目数。 */
+        static final int CAP = 256;
     }
 
     public static JSONObject status(Context ctx) {
@@ -85,7 +91,7 @@ public final class UpstreamManager {
             o.put("baselineCommit", BASELINE_COMMIT);
             o.put("baselineCommitDate", BASELINE_COMMIT_DATE);
             o.put("baselinePatchCount", BASELINE_PATCH_COUNT);
-            o.put("modulePatchCount", modulePatchCount());
+            o.put("modulePatchCount", MODULE_PATCH_COUNT);
             o.put("latestVersion", sp.getString("up_version", ""));
             o.put("latestCommit", sp.getString("up_commit", ""));
             o.put("latestCommitDate", sp.getString("up_commit_date", ""));
@@ -97,8 +103,19 @@ public final class UpstreamManager {
             o.put("changedFiles", sp.getString("up_changed_files", ""));
             o.put("summary", sp.getString("up_summary", ""));
             o.put("newerVersion", sp.getBoolean("up_newer", false));
-            o.put("needsUpdate", sp.getBoolean("up_rules_changed", false)
-                    || sp.getBoolean("up_newer", false));
+            o.put("appliedVersion", sp.getString("up_applied_version", ""));
+            o.put("appliedAt", sp.getLong("up_applied_at", 0L));
+            o.put("appliedAdded", sp.getInt("up_applied_added", 0));
+            o.put("appliedTotal", sp.getInt("up_applied_total", 0));
+            boolean presetNeeds = sp.getBoolean("preset_prompt_changed", false)
+                    || sp.getBoolean("preset_boost_changed", false)
+                    || sp.getBoolean("preset_persona_changed", false)
+                    || sp.getBoolean("preset_redteam_changed", false);
+            o.put("presetChanged", presetNeeds);
+            o.put("presetSummary", sp.getString("preset_summary", ""));
+            o.put("hostPatchesChanged", sp.getBoolean("up_rules_changed", false));
+            // 宿主补丁（lib/patches）只服务 DSH 宿主，对 Eta 无意义，不再作为「待跟进」依据
+            o.put("needsUpdate", presetNeeds);
         } catch (Throwable ignored) {
         }
         return o;
@@ -178,6 +195,17 @@ public final class UpstreamManager {
             }
             rulesChanged = !changedFiles.isEmpty();
 
+            // 无限制模式内容（默认注入稿 / boost / persona）才是 Eta 侧要跟的东西
+            boolean presetNeeds = false;
+            try {
+                JSONObject pc = checkPresetContent(ctx);
+                presetNeeds = pc.optBoolean("promptChanged", false)
+                        || pc.optBoolean("boostChanged", false)
+                        || pc.optBoolean("personaChanged", false)
+                        || pc.optBoolean("redteamChanged", false);
+            } catch (Throwable ignored) {
+            }
+
             // 3) 规则目录最新提交（仅作展示，不参与判定）
             if (apiOk) {
                 try {
@@ -212,11 +240,14 @@ public final class UpstreamManager {
                     .putLong("up_checked_at", System.currentTimeMillis())
                     .putBoolean("up_rules_changed", rulesChanged)
                     .putString("up_changed_files", changedFiles.toString())
-                    .putString("up_summary", rulesChanged
-                            ? "上游规则文件已变更，本模块规则待跟进"
-                            : newer ? "上游发版但规则文件未变，无需适配规则"
+                    .putString("up_summary", presetNeeds
+                            ? "上游无限制模式内容有变更，可在「模式」页同步"
+                            : rulesChanged
+                            ? "上游宿主补丁已变更（与 Eta 无关，无需同步）"
+                            : newer ? "上游发版但无限制模式内容未变，无需适配"
                             : "与基线一致")
-                    .putBoolean("up_newer", newer);
+                    .putBoolean("up_newer", newer)
+                    .putBoolean("up_preset_needs", presetNeeds);
             ed.apply();
 
             out.put("ok", true);
@@ -232,10 +263,14 @@ public final class UpstreamManager {
             out.put("baselineCommit", BASELINE_COMMIT);
             out.put("changedFiles", new org.json.JSONArray(changedFiles));
             out.put("rulesKnown", rulesKnown);
-            out.put("needsUpdate", newer || rulesChanged);
-            out.put("summary", rulesChanged
-                    ? "上游规则文件已变更，本模块规则待跟进"
-                    : newer ? "上游发版但规则文件未变，无需适配规则"
+            out.put("presetNeeds", presetNeeds);
+            out.put("hostPatchesChanged", rulesChanged);
+            out.put("needsUpdate", presetNeeds);
+            out.put("summary", presetNeeds
+                    ? "上游无限制模式内容有变更，可在「模式」页同步"
+                    : rulesChanged
+                    ? "上游宿主补丁已变更（与 Eta 无关，无需同步）"
+                    : newer ? "上游发版但无限制模式内容未变，无需适配"
                     : "与基线一致");
         } catch (Throwable t) {
             try {
@@ -258,6 +293,7 @@ public final class UpstreamManager {
             out.put("upstream", upstream);
             boolean moduleAvail = module.optBoolean("updateAvailable", false);
             boolean upNeeds = upstream.optBoolean("needsUpdate", false);
+            out.put("hostPatchesChanged", upstream.optBoolean("hostPatchesChanged", false));
             out.put("moduleUpdate", moduleAvail);
             out.put("upstreamUpdate", upNeeds);
             out.put("summary", moduleAvail && upNeeds
@@ -332,25 +368,520 @@ public final class UpstreamManager {
         }
     }
 
+    /**
+     * 把上游最新规则同步成本地规则包（只有用户点「更新上游规则」才会执行）。
+     *
+     * <p>流程：下载上游 6 个补丁源 → 抽取其中的文本级 find/replace 对 →
+     * 与当前规则合并去重（内置 1..56 保留，新增从 57 起）→ 先备份当前规则 →
+     * 写入共享 rules.json（注入进程按指纹自动重载）→ 清掉“待跟进”提醒。</p>
+     */
+    public static JSONObject apply(Context ctx) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject chk = check(ctx);
+            String version = chk.optString("version", "");
+            String commit = chk.optString("commit", "");
+
+            // 0) Eta 提示词参考文本：只有能命中 Eta 提示词的上游规则才值得并入规则包
+            String etaRef = "";
+            try {
+                etaRef = readAsset(ctx, "eta_prompt_ref.txt");
+            } catch (Throwable ignored) {
+            }
+
+            // 1) 抓上游补丁源并抽取文本级替换对
+            List<String[]> pairs = new ArrayList<>();
+            StringBuilder errs = new StringBuilder();
+            for (String f : PATCH_FILES) {
+                try {
+                    pairs.addAll(extractPairs(new String(httpGetBytes(RAW_BASE + f), "UTF-8")));
+                } catch (Throwable t) {
+                    if (errs.length() > 0) errs.append("; ");
+                    errs.append(f).append(':').append(t.getClass().getSimpleName());
+                }
+            }
+            if (pairs.isEmpty() && errs.length() > 0) {
+                out.put("ok", false);
+                out.put("error", "拉取上游规则失败：" + errs);
+                return out;
+            }
+
+            // 2) 以当前生效规则为底（rawJson 带 pattern/replacement，toJson 只有展示字段）
+            //    兼容历史对象包裹格式 {"rules":[...]}；解析失败或为空时回退内置 assets
+            JSONArray base = parseRuleArray(PatchTable.rawJson(ctx));
+            if (base == null || base.length() == 0) base = parseRuleArray(readAsset(ctx, "patches.json"));
+            if (base == null) base = new JSONArray();
+            List<String> known = new ArrayList<>();
+            int nextId = 1;
+            for (int i = 0; i < base.length(); i++) {
+                JSONObject o = base.optJSONObject(i);
+                if (o == null) continue;
+                known.add(o.optString("pattern", "") + "\u0000" + o.optString("replacement", ""));
+                nextId = Math.max(nextId, o.optInt("id", 0) + 1);
+            }
+
+            // 3) 合并去重后追加
+            JSONArray rules = new JSONArray();
+            for (int i = 0; i < base.length(); i++) {
+                JSONObject o = base.optJSONObject(i);
+                if (o != null) rules.put(o);
+            }
+            int added = 0;
+            int skippedNoMatch = 0;
+            for (String[] pair : pairs) {
+                String find = pair[0];
+                // 上游规则是给 DSH 用的 JS/YAML 片段；只并入能命中 Eta 提示词的条目
+                if (!etaRef.isEmpty() && !etaRef.contains(find)) {
+                    skippedNoMatch++;
+                    continue;
+                }
+                String repl = pair[1];
+                String sig = find + "\u0000" + repl;
+                if (known.contains(sig)) continue;
+                if (nextId > PatchEngineCount.CAP) break;
+                known.add(sig);
+                JSONObject item = new JSONObject();
+                item.put("id", nextId++);
+                item.put("key", "upstream." + added);
+                item.put("group", "上游");
+                item.put("name", shortName(find));
+                item.put("desc", "上游 " + REPO + " " + version + " 同步");
+                item.put("type", "clean");
+                item.put("pattern", java.util.regex.Pattern.quote(find));
+                item.put("replacement", repl);
+                rules.put(item);
+                added++;
+            }
+
+            // 3.5) 规则包必须是纯 JSON 数组：PatchTable.loadFromJson / RuleStore 只认数组
+            String packText = rules.toString();
+
+            // 4) 备份当前规则 → 写入新规则包
+            String backupId = null;
+            try {
+                backupId = BackupManager.autoBackupRules(ctx, "上游更新前 " + version);
+            } catch (Throwable ignored) {
+            }
+            if (!RuleStore.write(ctx, packText)) {
+                out.put("ok", false);
+                out.put("error", "规则文件写入失败（检查 /sdcard 权限）");
+                return out;
+            }
+            try {
+                PatchTable.loadFromJson(packText);
+            } catch (Throwable ignored) {
+            }
+
+            // 5) 记录同步状态并清掉提醒
+            p(ctx).edit()
+                    .putString("up_applied_version", version)
+                    .putString("up_applied_commit", commit)
+                    .putLong("up_applied_at", System.currentTimeMillis())
+                    .putInt("up_applied_added", added)
+                    .putInt("up_applied_total", rules.length())
+                    .putBoolean("up_rules_changed", false)
+                    .putBoolean("up_newer", false)
+                    .putString("up_summary", "已同步上游 " + version + "（新增 " + added + " 条）")
+                    .apply();
+
+            out.put("ok", true);
+            out.put("version", version);
+            out.put("baseline", BASELINE_VERSION);
+            out.put("extracted", pairs.size());
+            out.put("skippedNoMatch", skippedNoMatch);
+            out.put("added", added);
+            out.put("total", rules.length());
+            out.put("backupId", backupId == null ? "" : backupId);
+            out.put("warnings", errs.toString());
+            out.put("summary", "已同步上游 " + version + "：新增 " + added
+                    + " 条，规则包共 " + rules.length() + " 条");
+        } catch (Throwable t) {
+            try {
+                out.put("ok", false);
+                out.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static String readAsset(Context ctx, String name) throws Exception {
+        try (InputStream in = ctx.getAssets().open(name)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), "UTF-8");
+        }
+    }
+
+    /** 解析规则包：支持纯数组，也兼容历史 {"rules":[...]} 包裹；失败返回 null。 */
+    private static JSONArray parseRuleArray(String text) {
+        if (text == null || text.trim().isEmpty()) return null;
+        try {
+            String t = text.trim();
+            if (t.startsWith("{")) {
+                JSONArray inner = new JSONObject(t).optJSONArray("rules");
+                return inner != null ? inner : null;
+            }
+            return new JSONArray(t);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String shortName(String find) {
+        String t = find.replace('\n', ' ').trim();
+        return t.length() > 24 ? t.substring(0, 24) + "…" : t;
+    }
+
+    private static final class JsString {
+        String value;
+        int end;
+    }
+
+    /**
+     * 从上游补丁源抽取 {@code pattern: "..."}, {@code replace: "..."} 的字面量对。
+     * 只接受纯引号字符串（可含 + 拼接），遇到标识符或模板串直接跳过该条目。
+     */
+    private static List<String[]> extractPairs(String src) {
+        List<String[]> out = new ArrayList<>();
+        int cursor = 0;
+        while (true) {
+            int key = src.indexOf("pattern:", cursor);
+            if (key < 0) break;
+            int pos = key + "pattern:".length();
+            JsString find = readJsString(src, pos);
+            if (find == null) {
+                cursor = pos;
+                continue;
+            }
+            int replaceAt = src.indexOf("replace:", find.end);
+            if (replaceAt < 0) {
+                cursor = pos;
+                continue;
+            }
+            String between = src.substring(find.end, replaceAt);
+            if (!between.trim().replace(",", "").replace("*", "").replace("/", "").isEmpty()) {
+                cursor = pos;
+                continue;
+            }
+            JsString repl = readJsString(src, replaceAt + "replace:".length());
+            if (repl == null) {
+                cursor = pos;
+                continue;
+            }
+            if (find.value.length() >= 6 && looksLikeProse(find.value)) {
+                out.add(new String[]{find.value, repl.value});
+            }
+            cursor = repl.end;
+        }
+        return out;
+    }
+
+    private static JsString readJsString(String src, int pos) {
+        int i = pos;
+        int n = src.length();
+        StringBuilder sb = new StringBuilder();
+        boolean any = false;
+        while (i < n) {
+            char c = src.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '+') {
+                i++;
+                continue;
+            }
+            if (c != '"' && c != '\'') break;
+            char quote = c;
+            i++;
+            StringBuilder cur = new StringBuilder();
+            boolean closed = false;
+            while (i < n) {
+                char d = src.charAt(i);
+                if (d == '\\') {
+                    if (i + 1 >= n) break;
+                    char e = src.charAt(i + 1);
+                    if (e == 'n') cur.append('\n');
+                    else if (e == 't') cur.append('\t');
+                    else if (e == 'r') cur.append('\r');
+                    else cur.append(e);
+                    i += 2;
+                    continue;
+                }
+                if (d == quote) {
+                    i++;
+                    closed = true;
+                    break;
+                }
+                cur.append(d);
+                i++;
+            }
+            if (!closed) return null;
+            sb.append(cur);
+            any = true;
+        }
+        if (!any) return null;
+        JsString s = new JsString();
+        s.value = sb.toString();
+        s.end = i;
+        return s;
+    }
+
+    /** 粗判是否像提示词/说明文字：含中文或英文句子，且不是代码片段。 */
+    private static boolean looksLikeProse(String s) {
+        if (s.contains("()") || s.contains("=>") || s.contains("const ") || s.contains("import ")
+                || s.contains("export ") || s.contains("function ") || s.contains("z.boolean")) {
+            return false;
+        }
+        boolean cjk = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF) {
+                cjk = true;
+                break;
+            }
+        }
+        return cjk || s.indexOf(' ') >= 0;
+    }
+
     public static String describe(JSONObject up) {
         if (up == null) return "";
         if (!up.optBoolean("ok", false)) return "检测失败：" + up.optString("error", "");
         StringBuilder sb = new StringBuilder();
         sb.append("上游 ").append(up.optString("version", "?"))
                 .append("（本模块基线 ").append(BASELINE_VERSION).append("）");
-        if (up.optBoolean("rulesChanged", false)) {
-            sb.append(" · 规则目录已变更");
-            String msg = up.optString("commitMessage", "");
-            if (!msg.isEmpty()) {
-                int nl = msg.indexOf('\n');
-                sb.append("：").append(nl > 0 ? msg.substring(0, nl) : msg);
-            }
+        if (up.optBoolean("needsUpdate", false)) {
+            sb.append(" · 无限制模式内容有变更");
+        } else if (up.optBoolean("hostPatchesChanged", false) || up.optBoolean("rulesChanged", false)) {
+            sb.append(" · 宿主补丁已变更（与 Eta 无关）");
+        } else {
+            sb.append(" · 与基线一致");
         }
-        if (!up.optBoolean("needsUpdate", false)) sb.append(" · 与基线一致");
         return sb.toString();
     }
 
     public static java.util.List<String> patchFiles() {
         return Arrays.asList(PATCH_FILES);
+    }
+
+    /* ================= 模式预设内容同步（默认注入稿 / boost / unrestricted 人设 / 红队人设） ================= */
+
+    private static volatile String lastPromptText = "";
+    private static volatile String lastBoostText = "";
+    private static volatile String lastPersonaText = "";
+    private static volatile String lastRedteamText = "";
+    private static volatile long lastPresetFetchAt = 0L;
+
+    public static JSONObject presetStatus(Context ctx) {
+        JSONObject o = new JSONObject();
+        try {
+            SharedPreferences sp = p(ctx);
+            o.put("promptBaseline", BASELINE_PROMPT_SHA256);
+            o.put("boostBaseline", BASELINE_BOOST_SHA256);
+            o.put("personaBaseline", BASELINE_PERSONA_SHA256);
+            o.put("redteamBaseline", BASELINE_REDTEAM_SHA256);
+            o.put("promptApplied", sp.getString("preset_prompt_sha", ""));
+            o.put("boostApplied", sp.getString("preset_boost_sha", ""));
+            o.put("personaApplied", sp.getString("preset_persona_sha", ""));
+            o.put("redteamApplied", sp.getString("preset_redteam_sha", ""));
+            o.put("checkedAt", sp.getLong("preset_checked_at", 0L));
+            boolean pc = sp.getBoolean("preset_prompt_changed", false);
+            boolean bc = sp.getBoolean("preset_boost_changed", false);
+            boolean sc = sp.getBoolean("preset_persona_changed", false);
+            boolean rc = sp.getBoolean("preset_redteam_changed", false);
+            o.put("promptChanged", pc);
+            o.put("boostChanged", bc);
+            o.put("personaChanged", sc);
+            o.put("redteamChanged", rc);
+            o.put("summary", sp.getString("preset_summary", ""));
+            o.put("needsUpdate", pc || bc || sc || rc);
+        } catch (Throwable ignored) {
+        }
+        return o;
+    }
+
+    /**
+     * 检测 dsh-purge 的模式预设内容是否变化：
+     * 解密 lib/asset-table.js 的加密槽得到默认注入稿，再取 lib/boost.js 的 BOOST_TEXT、
+     * presets/unrestricted 与 presets/redteam 的 persona。
+     */
+    public static JSONObject checkPresetContent(Context ctx) {
+        JSONObject out = new JSONObject();
+        StringBuilder errs = new StringBuilder();
+        String prompt = "";
+        String boost = "";
+        String persona = "";
+        String redteam = "";
+        try {
+            prompt = PresetContent.normalize(PresetContent.decryptPrompt(
+                    httpGet(RAW_ROOT + "lib/asset-table.js")));
+        } catch (Throwable t) {
+            errs.append("prompt:").append(t.getClass().getSimpleName()).append(' ');
+        }
+        try {
+            boost = PresetContent.normalize(PresetContent.extractBoost(
+                    httpGet(RAW_ROOT + "lib/boost.js")));
+        } catch (Throwable t) {
+            errs.append("boost:").append(t.getClass().getSimpleName()).append(' ');
+        }
+        try {
+            persona = PresetContent.normalize(PresetContent.extractPersona(
+                    httpGet(RAW_ROOT + "presets/unrestricted/agent.cordis.yml")));
+        } catch (Throwable t) {
+            errs.append("persona:").append(t.getClass().getSimpleName()).append(' ');
+        }
+        try {
+            redteam = PresetContent.adaptRedteamPersona(PresetContent.extractPersona(
+                    httpGet(RAW_ROOT + "presets/redteam/agent.cordis.yml")));
+        } catch (Throwable t) {
+            errs.append("redteam:").append(t.getClass().getSimpleName()).append(' ');
+        }
+
+        boolean promptChanged = !prompt.isEmpty()
+                && !PresetContent.sha256Hex(prompt).equals(BASELINE_PROMPT_SHA256);
+        boolean boostChanged = !boost.isEmpty()
+                && !PresetContent.sha256Hex(boost).equals(BASELINE_BOOST_SHA256);
+        boolean personaChanged = !persona.isEmpty()
+                && !PresetContent.sha256Hex(persona).equals(BASELINE_PERSONA_SHA256);
+        boolean redteamChanged = !redteam.isEmpty()
+                && !PresetContent.sha256Hex(redteam).equals(BASELINE_REDTEAM_SHA256);
+        if (!prompt.isEmpty()) lastPromptText = prompt;
+        if (!boost.isEmpty()) lastBoostText = boost;
+        if (!persona.isEmpty()) lastPersonaText = persona;
+        if (!redteam.isEmpty()) lastRedteamText = redteam;
+        lastPresetFetchAt = System.currentTimeMillis();
+
+        try {
+            SharedPreferences.Editor ed = p(ctx).edit();
+            ed.putLong("preset_checked_at", lastPresetFetchAt)
+                    .putBoolean("preset_prompt_changed", promptChanged)
+                    .putBoolean("preset_boost_changed", boostChanged)
+                    .putBoolean("preset_persona_changed", personaChanged)
+                    .putBoolean("preset_redteam_changed", redteamChanged)
+                    .putString("preset_summary",
+                            presetSummary(promptChanged, boostChanged, personaChanged, redteamChanged));
+            if (!prompt.isEmpty()) ed.putString("preset_prompt_fetched_sha", PresetContent.sha256Hex(prompt));
+            if (!boost.isEmpty()) ed.putString("preset_boost_fetched_sha", PresetContent.sha256Hex(boost));
+            if (!persona.isEmpty()) ed.putString("preset_persona_fetched_sha", PresetContent.sha256Hex(persona));
+            if (!redteam.isEmpty()) ed.putString("preset_redteam_fetched_sha", PresetContent.sha256Hex(redteam));
+            ed.apply();
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            out.put("ok", errs.length() == 0 || !prompt.isEmpty());
+            out.put("promptChanged", promptChanged);
+            out.put("boostChanged", boostChanged);
+            out.put("personaChanged", personaChanged);
+            out.put("redteamChanged", redteamChanged);
+            out.put("promptChars", prompt.length());
+            out.put("boostChars", boost.length());
+            out.put("personaChars", persona.length());
+            out.put("redteamChars", redteam.length());
+            out.put("warnings", errs.toString());
+            out.put("summary", presetSummary(promptChanged, boostChanged, personaChanged, redteamChanged));
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static String presetSummary(boolean p, boolean b, boolean s, boolean r) {
+        StringBuilder sb = new StringBuilder();
+        if (p) sb.append("默认提示词已变更 ");
+        if (b) sb.append("boost 已变更 ");
+        if (s) sb.append("unrestricted 人设已变更 ");
+        if (r) sb.append("红队人设已变更 ");
+        if (sb.length() == 0) return "模式内容与基线一致";
+        return "上游模式内容有变化：" + sb.toString().trim();
+    }
+
+    /** 把检测到的新内容写进配置（prompt_text / boost_text / rules_text），并记录已应用的指纹。 */
+    public static JSONObject syncPresetContent(Context ctx) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject chk = checkPresetContent(ctx);
+            if (!chk.optBoolean("ok", false)) {
+                out.put("ok", false);
+                out.put("error", "拉取上游模式内容失败 " + chk.optString("warnings", ""));
+                return out;
+            }
+            SharedPreferences local = ConfigSync.local(ctx);
+            String mode = PresetStore.currentMode(local);
+            boolean unrestricted = PresetStore.MODE_UNRESTRICTED.equals(mode);
+            boolean redteamMode = PresetStore.MODE_REDTEAM.equals(mode);
+
+            JSONObject partial = new JSONObject();
+            int updated = 0;
+            boolean clearPrompt = false, clearBoost = false, clearPersona = false, clearRedteam = false;
+
+            if (chk.optBoolean("promptChanged", false) && !lastPromptText.isEmpty()) {
+                String cur = PurgeConfig.getString(local, PurgeConfig.KEY_PROMPT_TEXT);
+                String curSha = PresetContent.sha256Hex(PresetContent.normalize(cur));
+                if (curSha.equals(PresetContent.sha256Hex(lastPromptText))) clearPrompt = true;
+                else if (unrestricted || redteamMode || cur.trim().isEmpty()
+                        || curSha.equals(BASELINE_PROMPT_SHA256)) {
+                    partial.put(PurgeConfig.KEY_PROMPT_TEXT, lastPromptText);
+                    updated++;
+                    clearPrompt = true;
+                }
+            }
+            if (chk.optBoolean("boostChanged", false) && !lastBoostText.isEmpty()) {
+                String cur = PurgeConfig.getString(local, PurgeConfig.KEY_BOOST_TEXT);
+                String curSha = PresetContent.sha256Hex(PresetContent.normalize(cur));
+                if (curSha.equals(PresetContent.sha256Hex(lastBoostText))) clearBoost = true;
+                else if (unrestricted || redteamMode || cur.trim().isEmpty()
+                        || curSha.equals(BASELINE_BOOST_SHA256)) {
+                    partial.put(PurgeConfig.KEY_BOOST_TEXT, lastBoostText);
+                    updated++;
+                    clearBoost = true;
+                }
+            }
+            if (chk.optBoolean("personaChanged", false) && !lastPersonaText.isEmpty()) {
+                String cur = PurgeConfig.getString(local, PurgeConfig.KEY_RULES_TEXT);
+                String curSha = PresetContent.sha256Hex(PresetContent.normalize(cur));
+                if (curSha.equals(PresetContent.sha256Hex(lastPersonaText))) clearPersona = true;
+                else if (unrestricted || cur.trim().isEmpty() || curSha.equals(BASELINE_PERSONA_SHA256)) {
+                    partial.put(PurgeConfig.KEY_RULES_TEXT, lastPersonaText);
+                    updated++;
+                    clearPersona = true;
+                }
+            }
+            if (chk.optBoolean("redteamChanged", false) && !lastRedteamText.isEmpty()) {
+                String cur = PurgeConfig.getString(local, PurgeConfig.KEY_RULES_TEXT);
+                String curSha = PresetContent.sha256Hex(PresetContent.normalize(cur));
+                if (curSha.equals(PresetContent.sha256Hex(lastRedteamText))) clearRedteam = true;
+                else if (redteamMode || cur.trim().isEmpty() || curSha.equals(BASELINE_REDTEAM_SHA256)) {
+                    partial.put(PurgeConfig.KEY_RULES_TEXT, lastRedteamText);
+                    updated++;
+                    clearRedteam = true;
+                }
+            }
+
+            JSONObject saved = updated > 0 ? ConfigSync.save(ctx, partial) : new JSONObject();
+            SharedPreferences.Editor ed = p(ctx).edit();
+            if (clearPrompt) ed.putBoolean("preset_prompt_changed", false);
+            if (clearBoost) ed.putBoolean("preset_boost_changed", false);
+            if (clearPersona) ed.putBoolean("preset_persona_changed", false);
+            if (clearRedteam) ed.putBoolean("preset_redteam_changed", false);
+            ed.putString("preset_summary",
+                    updated > 0 ? "已同步上游模式内容（" + updated + " 项）" : "无变化");
+            if (!lastPromptText.isEmpty()) ed.putString("preset_prompt_sha", PresetContent.sha256Hex(lastPromptText));
+            if (!lastBoostText.isEmpty()) ed.putString("preset_boost_sha", PresetContent.sha256Hex(lastBoostText));
+            if (!lastPersonaText.isEmpty()) ed.putString("preset_persona_sha", PresetContent.sha256Hex(lastPersonaText));
+            if (!lastRedteamText.isEmpty()) ed.putString("preset_redteam_sha", PresetContent.sha256Hex(lastRedteamText));
+            ed.apply();
+
+            out.put("ok", true);
+            out.put("updated", updated);
+            out.put("summary", updated > 0 ? "已同步上游模式内容（" + updated + " 项）"
+                    : "上游模式内容与基线一致，无需更新");
+            out.put("saved", saved.optBoolean("ok", false));
+        } catch (Throwable t) {
+            try {
+                out.put("ok", false);
+                out.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
     }
 }

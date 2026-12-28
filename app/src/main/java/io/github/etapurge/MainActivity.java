@@ -106,26 +106,13 @@ public class MainActivity extends Activity {
                 if (intent == null) return;
                 String json = intent.getStringExtra(PurgeConfig.EXTRA_JSON);
                 if (json == null) return;
-                JSONObject parsed;
                 try {
-                    parsed = new JSONObject(json); // 校验 JSON 合法
+                    new JSONObject(json); // 校验 JSON 合法
                 } catch (Throwable t) {
                     return;
                 }
                 SharedPreferences p = getSharedPreferences(PurgeConfig.PREFS_STATUS, Context.MODE_PRIVATE);
-                SharedPreferences.Editor ed = p.edit();
-                long now = System.currentTimeMillis();
-                // 三个目标包各自上报一份状态，按包分键保存，避免 coexist / dev 覆盖 release。
-                String pkg = parsed.optString("targetPackage", "");
-                if (!pkg.isEmpty()) {
-                    ed.putString("latest:" + pkg, json).putLong("latestAt:" + pkg, now);
-                }
-                // 兼容键：只在比已缓存的更新时覆盖，供老 WebUI 读取。
-                long prevAt = p.getLong("latestAt", 0L);
-                if (parsed.optLong("reportedAt", 0L) >= prevAt) {
-                    ed.putString("latest", json).putLong("latestAt", now);
-                }
-                ed.apply();
+                p.edit().putString("latest", json).putLong("latestAt", System.currentTimeMillis()).apply();
                 notifyWeb("onHookStatus");
             }
         };

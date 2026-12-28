@@ -25,7 +25,7 @@ public final class ConfigSync {
     private ConfigSync() {}
 
     private static final String KEY_CONFIG_SCHEMA = "config_schema";
-    private static final int CONFIG_SCHEMA = 5;
+    private static final int CONFIG_SCHEMA = 4;
 
     public static SharedPreferences local(Context ctx) {
         return ctx.getSharedPreferences(PurgeConfig.PREFS_LOCAL, Context.MODE_PRIVATE);
@@ -71,28 +71,18 @@ public final class ConfigSync {
             }
         }
         if (schema < 4) {
-            // 1.9.0 起尾部强化段改用 dsh-purge 的 BOOST_TEXT；只替换未被用户改过的旧内置稿
-            String boost = "";
-            try {
-                boost = p.getString(PurgeConfig.KEY_BOOST_TEXT, "");
-            } catch (Throwable ignored) {
-            }
-            if (boost.isEmpty() || boost.startsWith(PurgeConfig.OLD_DEFAULT_BOOST_PREFIX)) {
-                ed.putString(PurgeConfig.KEY_BOOST_TEXT, PurgeConfig.DEFAULT_BOOST);
-            }
-        }
-        if (schema < 5) {
-            // 自更新源从上游仓库迁到本仓库：本分支含 Eta Flat 适配，
-            // 继续指向上游会下载到不含适配的旧包并覆盖本分支。
-            String repo = "";
-            try {
-                repo = p.getString(PurgeConfig.KEY_UPDATE_REPO, "");
-            } catch (Throwable ignored) {
-            }
-            if (repo.isEmpty()
-                    || PurgeConfig.UPSTREAM_UPDATE_REPO.equals(repo)
-                    || PurgeConfig.LEGACY_UPDATE_REPO.equals(repo)) {
-                ed.putString(PurgeConfig.KEY_UPDATE_REPO, PurgeConfig.DEFAULT_UPDATE_REPO);
+            // 1.9.0 起引入模式预设。老用户按原行为迁移：patch_off 非空 → 自定义，否则 → 全量清洗；
+            // 全新安装（schema=0）保留默认的「无限制模式」。
+            if (schema >= 1) {
+                String off = "";
+                try {
+                    off = p.getString(PurgeConfig.KEY_PATCH_OFF, "");
+                } catch (Throwable ignored) {
+                }
+                ed.putString(PurgeConfig.KEY_PRESET_MODE,
+                        (off != null && !off.trim().isEmpty())
+                                ? PresetStore.MODE_CUSTOM : PresetStore.MODE_FULL);
+                changed = true;
             }
         }
         if (schema < CONFIG_SCHEMA) {

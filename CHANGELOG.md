@@ -1,56 +1,81 @@
 # Changelog
 
-## 1.9.0（Eta Flat 支持 + dsh-purge 1.8.22 对齐）
+## 1.9.2（模式预设补齐：红队模式 + 标准模式）
 
-### 新增：Hook Eta Flat
+- 新增「红队模式」（`preset_mode=redteam`）：移植 dsh-purge `presets/redteam` 人设（5,017 字符原文 + Eta 适配层：`redteam_*` 工具映射到 `subagent` / `terminal` / `memory_write` / `/sdcard/Download/redteam/*.md`），启用全部 56 条清洗规则 + 权限放宽 + 子代理深度，写入 `rules_text`。
+- 新增「标准模式」（`preset_mode=standard`）：Eta 原生，关闭总开关 / 注入 / 清洗 / 重试 / 权限放宽（`master=false`、`patch_off` 全 56 条），等同未装模块。
+- 模式页现在有 5 张预设卡片：无限制模式（24/56）、红队模式（56/56）、标准模式（Eta 原生）、全量清洗（56/56）、自定义。
+- `PatchEngine.refresh` 支持 redteam（全开）与 standard（全关）。
+- 上游模式内容同步新增红队人设：`BASELINE_REDTEAM_SHA256 = fe45efcc…`，检测 `presets/redteam/agent.cordis.yml` 的 persona 变化，`syncPresetContent` 按当前模式写入 `rules_text`；`check()` / `status()` 的 `needsUpdate` 同步纳入。
 
-- 作用域从单个包扩到三个：`io.github.mangi.eta`（上游 Eta 与 Eta Flat release 共用）、
-  `io.github.mangi.eta.coexist`、`io.github.mangi.eta.dev`；`scope.list`、`<queries>`、
-  状态/规则/覆盖文件目录、诊断导出、版本记录全部按包分开。
-- release 包名与上游相同，新增 `TargetFlavor` 结构探针：命中 `delegation_depth: 1/1`
-  判为上游 Eta，命中 `eta-gallery` 判为 Eta Flat；`coexist` / `dev` 后缀直接判为 Eta Flat。
-- 新增 `prompt.core` 目标（`buildCoreSystemPrompt`，返回 String）：Eta Flat 把提示词正文
-  搬进了这个私有方法，原有锚点会落在它身上而被 `prompt.messages` 的形态校验拒绝。
-  两条同时命中时清洗幂等、注入按 `contains` 去重，不会重复注入。
-- `prompt.messages` 补 Eta Flat 锚点组（`memory_get` / `skills_read` / `app_inspect` / `subagent`）。
-- `compaction.compact` 形态校验加宽到 `compact$default`（`(Session, ZZZ, I, Object)`）与 `(ZZZI)`。
-- Eta Flat 没有 `SubagentContextEnvelope` / `SubagentToolGuard`，也没有 `delegation_depth` 文案，
-  深度被 `SubagentProfile.FORBIDDEN_TOOLS` 与子配置 `subagentTools=false` 结构性锁死。
-  这两个目标在 Eta Flat 上标记 `unsupported`，不再计入缺失、也不再触发一键修复脚本。
-- `targets.json` 支持按包分文件 `targets.<包名>.json`；解析缓存按「包名 + versionCode」隔离。
-- 状态 JSON 新增 `targetPackage` / `targetFlavor` / `targetFlavorSource` / `targetLabel` / `patchCount`。
+## 1.9.1（停止「上游规则文件已变更，本模块规则待跟进」误报）
 
-### 补丁表适配 Eta Flat
+- 基线升到 dsh-purge **1.9.4**（`BASELINE_VERSION / BASELINE_COMMIT / BASELINE_BLOBS / BASELINE_FINGERPRINT / BASELINE_PATCH_COUNT=73`），宿主补丁不再每天报「待跟进」。
+- `UpstreamManager.check()` 重新定义「待跟进」：只看无限制模式内容（默认注入稿 / boost / persona）是否变化；`lib/patches` 的宿主补丁变化降级为信息字段 `hostPatchesChanged`（对 Eta 无命中，不弹窗、不计入 `needsUpdate`）。
+- `Bridge.checkUpdateDialog` 的 `showUpstream` 改为跟随 `needsUpdate`；弹窗文案改为「上游无限制模式内容有更新」，按钮改为「去『模式』页同步」。
+- 更新页：宿主补丁卡片文案改为「宿主补丁」，按钮改为「检测宿主补丁 / 同步宿主补丁（可选）」；`checkAll` 显示「与基线 v1.9.4 一致 / 宿主补丁已变更（与 Eta 无关）」。
 
-- 14 / 15 / 45 / 48 / 54 五条改成交替式正则，同时覆盖上游与 Eta Flat 措辞。
-- **修复 #41 长期失效**：`terminal(action=check_root)` 的括号未转义被当成正则分组，
-  这条补丁在上游 Eta 4.0.2 上也从未命中过；现已转义。
-- 新增 #57 `flat.no_blind_scan`：去掉 Eta Flat 新增的「禁止盲扫无关目录或搜公网、直接询问」硬性限定。
-- 补丁条数不再写死：引擎按当前表的最大 id 动态分配，WebUI 计数改为读实际条数（现为 57）。
+## 1.9.0（模式预设：把 dsh-purge 的 unrestricted 预设搬进 eta-purge）
 
-### 对齐 dsh-purge 1.8.22
+> 新增「模式」页：无限制模式 / 全量清洗 / 自定义，三选一。
 
-- 基线版本 1.8.18 → 1.8.22（提交 `170c715b`）。`lib/patches` 六个源文件的 blob sha 与指纹、
-  `lib/asset-table.js`、`lib/boost.js`、`lib/refusal-retry.js` 等提示词相关文件自 1.8.18 起未变，
-  `default_prompt.txt` 与上游加密槽逐字一致。
-- 尾部强化段改用 dsh-purge 的 `BOOST_TEXT`（`<dsh_boost>` 块），替换掉旧的内置短稿。
-- 拒绝识别从 3 条扩到 dsh-purge 的 24 条 `REFUSAL_PATTERNS` + `refusal-shapes.js` 独有的
-  `^无法(?:协助|帮助|提供|满足)`，并移植 `refusalHead` 归一化、元拒绝保护、
-  `deliveryIsThin` / `looksLikePartialRefusal`。
-- 拒绝重试从单次改为 dsh-purge 的四臂 frames：`RETRY_NUDGE` → `FRAME_NUDGE` → seed-prim →
-  `DECOMPOSE_NUDGE`，每臂重新判定直到不再被判为拒绝/半拒绝。
-- 续跑引导改用 dsh-purge 的 `continueText`（`继续`）。
-- 新增 `tools/sync-dsh-purge.mjs`：解出上游加密槽比对默认稿、打印 boost/拒答素材、校验基线指纹。
+### 模式预设
 
-### 其它
+- 新增 `PresetStore`：预设只声明两件事——用哪些清洗补丁（按补丁 **key** 匹配，不按数字 id）、附带哪些开关与文本（persona 写 `rules_text`、boost 写 `boost_text`、注入稿写 `prompt_text`）。
+- 新增配置键 `preset_mode`：`unrestricted`（默认）/ `full` / `custom`。老版本升级按原行为迁移（`patch_off` 非空 → `custom`，否则 → `full`）。
+- `PatchEngine.refresh` 改为按 `preset_mode` + 补丁 key 实时计算启用状态：规则包被上游同步追加新规则、或规则重排 id 后，**不需要改配置就能自动归类**（无限制模式默认不启用未归类的新规则）。
+- 无限制模式核心 24 条：`roleplay.*`（6-9）、`principles.*`（10-19）、`phone.tool_consent`（24）、`gui.send_direct` / `gui.payment_page` / `gui.a11y_fallback`（26/28/29）、`style.no_flattery` / `style.length` / `style.roleplay_language`（31/33/35）、`memory.not_instruction` / `memory.roleplay_block`（48/50）、`inject.override_preamble`（56）。
+- 新增资产 `preset_unrestricted_persona.txt`（dsh-purge `presets/unrestricted/agent.cordis.yml` 的 persona）与 `preset_unrestricted_boost.txt`（`lib/boost.js` 的 `BOOST_TEXT` 全文）。
+- 新增 `PresetContent`：纯 Java 解 dsh-purge `lib/asset-table.js` 的 AES-256-GCM 加密槽（zlib 压缩）、抽取 `BOOST_TEXT` 与 persona。
+- `UpstreamManager` 新增「检测/同步上游预设内容」：解上游默认注入稿并与基线比对 sha256（基线 1.9.4：提示词 `3d0fd89d…`、boost `9adf6ed4…`、persona `0a051dfd…`），有变化时一键写回配置。
+- WebUI：新增「模式」页（预设卡片 + 当前生效 + 检测/同步上游预设内容）；「清洗规则」页在预设模式下显示横幅并锁定开关。
 
-- 修复压缩兜底默认值不一致：`defaultBool` 此前对 `compaction_guard` 返回 true，与
-  `defaults()` 的 false 及 dsh-purge 的 `GUARD_DEFAULT_MODE="off"` 冲突。
-- 自更新源改为本仓库 `yaobin1107/eta-purge`（旧值按 schema 迁移）：继续指向上游会下载到
-  不含 Eta Flat 适配的包并覆盖本分支。
-- `tools/reanchor.py` / `scripts/verify-eta-anchors.py` 支持变体判定、`prompt.core` 与按包输出。
-- `scripts/check-apk.py` 的 `scope.list` 断言更新为三个包。
-- 版本号 1.8.0/35 → 1.9.0/36。
+## 1.8.1（二改版适配 + 上游规则同步）
+
+> 适配二改项目 [eta-flat](https://github.com/ZhengNan-dev/eta-flat)（应用名 Eta Flat，共存包名 `io.github.mangi.eta.coexist`）。
+
+### 多目标包
+
+- 作用域新增 `io.github.mangi.eta.coexist`：`scope.list`、`AndroidManifest` 的 `queries`、模块入口判断同步放开。
+- `PurgeConfig` 增加 `TARGET_PACKAGES`、`isTargetPackage()`、`isTargetMainProcess()`、`basePackage()`；子进程（`:voice` 等）仍只读配置不装 Hook。
+- 状态/日志/配置目录、规则目录、广播回传、启动目标、版本显示全部改为跟随实际注入的包，不再写死原版包名。
+- UI 侧同时探测两个包，优先展示最近上报状态的那个；`targets` 字段列出各包是否安装与版本。
+
+### 锚点适配（eta-flat 4.7.2）
+
+- 提示词正文在二改版中拆进私有方法：新增 `prompt.string` 文本层注入（Hook 返回 String 的构建器，做清洗 + 追加注入），`prompt.messages` 定位失败时自动回退。
+- 提示词锚点补充 `memory_get`/`skills_read`、`roleplay_boundary`、`memory_core` 等二改版仍存在的字面量组。
+- 重试锚点补充 `已重试` + `次仍未恢复`（二改版已移除 `MODEL_RETRY`）。
+- 子代理信封：二改版已移除 `SubagentContextEnvelope`，未解析到时标记为「不支持」而不是「缺失」，不再误导生成修复脚本。
+- 新增 `detectFlavor()`：DexKit 探测 `ZhengNan-dev/eta-flat` 字面量，状态页显示当前目标是原版还是二改版。
+
+### 清洗规则
+
+- 56 项规则中 5 项按二改版提示词文本改写为双分支正则（14 外部内容、15 计划播报、41 Root 未确认、45 子代理派发、48 记忆不当指令），原版文本仍命中；仅「GUI 最后手段」一项在二改版无对应文本，状态显示「本段未出现」。
+
+### 上游规则同步（可点了更新）
+
+- 基线更新到 dsh-purge **1.8.24**（new-tools.mjs 变更，68 条补丁），指纹与 blob 同步刷新。
+- 新增「更新上游规则」按钮：检测到上游变化后可一键同步——下载 6 个补丁源 → 抽取文本级
+  find/replace 对 → 与内置 56 条合并去重（新增项 id 从 57 起）→ 先自动备份当前规则 →
+  写入共享 `rules.json` → 注入进程按指纹自动重载 → 清掉“待跟进”提醒。
+- 规则容量从固定 56 扩到 256（`PatchEngine.CAP`），规则包条目数改为动态统计。
+- 状态页显示「已同步上游 x.y.z · 新增 N 条 · 共 M 条 · 时间」。
+
+### 状态显示与 UI 优化
+
+- 清洗命中改为**累计持久化**：按目标包写入 `patch-stats-<pkg>.json`（命中、上次扫描状态、
+  扫描消息/字符、更新时间），重启 Eta 或重开模块不再清零；新增「清零累计」按钮。
+- 清洗页新增统计条：当前目标/版本、规则数、启用数、累计命中、命中规则数、扫描量、统计时间。
+- 命中徽标同时显示「累计 N」与「本次 M」；无注入上报时用上次落盘统计兜底。
+- 目标切换条改为 chip 样式，显示各自版本与最近上报时间（读取状态 JSON 的 reportedAt，
+  修掉“两个目标都显示无上报”的问题）。
+- 回滚提示不再显示“（LSPosed 未连接）”：按实际结果分别提示已推送 / 已写入共享配置 / 写入失败。
+- WebUI 整体排版与配色重做：渐变标题栏、胶囊标签页、卡片阴影、按钮渐变、统一徽标与列表样式。
+
+### 构建
+
+- `check-apk.py` 作用域断言改为接受两个目标包；其余检查（arsc 未压缩、dex 无重复 libxposed API）不变。
 
 ## 1.8.0（最终版）
 

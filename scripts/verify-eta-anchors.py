@@ -1,38 +1,26 @@
 #!/usr/bin/env python3
-"""检查目标 APK 的字符串锚点是否仍唯一，并打印当前混淆后的方法描述符。
+"""检查 Eta APK 的字符串锚点是否仍唯一，并打印当前混淆后的方法描述符。
 
 用法：
     pip install androguard
-    python3 scripts/verify-eta-anchors.py /path/to/Eta-v4.7.2.apk
+    python3 scripts/verify-eta-anchors.py /path/to/Eta-v4.0.2.apk
 
 输出可用于更新 app/src/main/java/io/github/etapurge/hook/TargetResolver.java 里的 KNOWN_402。
-注意：KNOWN_402 只适用于上游 Eta 4.0.2；Eta Flat 的 R8 映射不同，必须走 DexKit 锚点或
-targets.<包名>.json 覆盖（见 tools/reanchor.py）。
 """
 import sys
 import zipfile
 import logging
 
 ANCHORS = {
-    "prompt.messages": [
-        ["<identity>", "<principles>"],
-        ["memory_get", "skills_read"],
-        ["app_inspect", "subagent"],
-    ],
-    "prompt.core": [
-        ["<identity>", "<principles>"],
-    ],
-    "retry.complete": [
-        ["已重试", "已保留此前完成的工具结果"],
-    ],
-    "compaction.compact": [
-        ["CONTEXT_CHECKPOINT_FAILED"],
-        ["CONTEXT_SUMMARY_FAILED"],
-    ],
+    "prompt.messages": ["<identity>", "<principles>"],
+    "retry.complete": ["已重试", "已保留此前完成的工具结果"],
+    "compaction.compact": ["CONTEXT_CHECKPOINT_FAILED"],
     "permission.permissions": [
-        ["agent_terminal_tools", "agent_browser_tools", "agent_subagent_enabled"],
+        "agent_terminal_tools",
+        "agent_browser_tools",
+        "agent_subagent_enabled",
     ],
-    "subagent.envelope": [["delegation_depth: 1/1"]],
+    "subagent.envelope": ["delegation_depth: 1/1"],
 }
 
 KNOWN_402 = {
@@ -42,9 +30,6 @@ KNOWN_402 = {
     "permission.permissions": "Lcg2;->X(Landroid/content/SharedPreferences;)Lxw;",
     "subagent.envelope": "Lv15;->C(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZZLcp6;)Ljava/lang/String;",
 }
-
-MARK_ETA = "delegation_depth: 1/1"
-MARK_ETA_FLAT = "eta-gallery"
 
 
 def dex_descriptor(method):
@@ -70,7 +55,6 @@ def main():
     z = zipfile.ZipFile(apk)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]
     found = {k: set() for k in ANCHORS}
-    all_strings = set()
     for dn in dex_names:
         d = DEX(z.read(dn))
         for c in d.get_classes():
@@ -86,46 +70,28 @@ def main():
                 for ins in insns:
                     if ins.get_name() in ("const-string", "const-string/jumbo"):
                         out = ins.get_output()
-                        for needle in sum(ANCHORS.values(), []) + [[MARK_ETA], [MARK_ETA_FLAT]]:
-                            for n in needle:
-                                if n in out:
-                                    strings.add(n)
-                all_strings |= strings
-                for key, groups in ANCHORS.items():
-                    for group in groups:
-                        if all(n in strings for n in group):
-                            found[key].add(dex_descriptor(m))
-
-    has_eta = MARK_ETA in all_strings
-    has_flat = MARK_ETA_FLAT in all_strings
-    flavor = "eta" if has_eta and not has_flat else (
-        "etaflat" if has_flat and not has_eta else ("both" if has_eta and has_flat else "unknown"))
-    print(f"变体判定：{flavor}（{MARK_ETA}={has_eta}，{MARK_ETA_FLAT}={has_flat}）")
+                        for needle in sum(ANCHORS.values(), []):
+                            if needle in out:
+                                strings.add(needle)
+                for key, needles in ANCHORS.items():
+                    if all(n in strings for n in needles):
+                        found[key].add(dex_descriptor(m))
 
     ok = True
-    for key, groups in ANCHORS.items():
+    for key, needles in ANCHORS.items():
         hits = sorted(found[key])
         if key == "permission.permissions":
             # R8 会把部分字符串合并进通用辅助方法，按签名过滤（与模块内 validator 等价）
             hits = [h for h in hits if "(Landroid/content/SharedPreferences;)" in h]
-        if key == "prompt.messages":
-            hits = [h for h in hits if h.count(";") >= 3 and ")L" in h]
-        if key == "prompt.core":
-            hits = [h for h in hits if h.endswith(")Ljava/lang/String;")]
-        if key == "compaction.compact":
-            hits = [h for h in hits if h.endswith(")V")]
-        if flavor == "etaflat" and key.startswith("subagent."):
-            print(f"[N/A] {key}: Eta Flat 结构性不存在")
-            continue
         known = KNOWN_402.get(key)
         state = "OK" if len(hits) == 1 else "CHECK"
         if len(hits) != 1:
             ok = False
-        print(f"[{state}] {key}: anchors={groups}")
+        print(f"[{state}] {key}: anchors={needles}")
         for h in hits:
             mark = " (known v4.0.2)" if h == known else ""
             print(f"    {h}{mark}")
-        if known and flavor == "eta" and known not in hits:
+        if known and known not in hits:
             print(f"    !! known descriptor missing: {known}")
             ok = False
     return 0 if ok else 1
